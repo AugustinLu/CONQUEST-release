@@ -435,6 +435,7 @@ contains
     integer :: i
 
     n_bands_active=fdf_integer('IO.maxnoWF',0)
+    if(n_bands_active<0) call cq_abort("IO.maxnoWF must not be negative: ",n_bands_active)
     if(n_bands_active>0) then
        allocate(band_no(n_bands_active))
        if (fdf_block('WaveFunctionsOut')) then
@@ -483,9 +484,17 @@ contains
     real(double) :: dk
     integer :: i, j, n
     character(len=256) :: run_line
+    character(len=10) :: basis_string
 
     berry_file = fdf_string(80,'Process.BerryFile','BerryPolarisation.dat')
     if(i_job==9) then
+       ! The coefficients must be on the PAOs.  PostProcessCQ sets the number of
+       ! support functions to the PAO count itself, so the basis is checked here.
+       basis_string = fdf_string(10,'Basis.BasisSet','PAOs')
+       if(leqi(basis_string,'blips')) call cq_abort("Berry phase: Basis.BasisSet blips is not supported "// &
+            "(the wavefunction coefficients are on the blip support functions, not on the PAOs)")
+       if(fdf_boolean('Basis.MultisiteSF',.false.)) call cq_abort("Berry phase: multi-site support "// &
+            "functions (Basis.MultisiteSF T) have not been tested with the Berry-phase jobs")
        ! Only the diagonal of the cell is read: a skewed cell would be wrong silently
        if(cell_nonortho>1.0e-8_double) call cq_abort("Berry phase: the cell is not orthorhombic "// &
             "(off-diagonal cell components, or PDB angles /= 90); this version supports orthorhombic "// &
@@ -580,17 +589,19 @@ contains
          stm_y_min, stm_y_max, nxmin, nymin, nzmin, gpv
     use dimens, ONLY: r_super_x, r_super_y, r_super_z, volume
     use block_module, only: n_pts_in_block, in_block_x,in_block_y,in_block_z
+    use GenComms, only: cq_abort
     !use units, ONLY: BohrToAng
 
     implicit none
 
-    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group
+    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group, ios
     real(double) :: BohrToAng
 
     BohrToAng = 1.0_double
 
     write(*,fmt='(2x,"Opening block file: ",a)') block_file
-    open(unit=17,file=block_file)
+    open(unit=17,file=block_file,status='old',iostat=ios)
+    if(ios/=0) call cq_abort("Cannot open the block file "//trim(block_file))
     ! Numbers of blocks in x/y/z
     read(17,*) nblockx,nblocky,nblockz
     write(*,fmt='(4x,"Blocks in x, y, z: ",3i5)') nblockx,nblocky,nblockz
@@ -651,13 +662,15 @@ contains
 
     use datatypes
     use local, ONLY: nprocs
+    use GenComms, only: cq_abort
 
     implicit none
 
-    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group, nblockx,nblocky,nblockz
+    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group, nblockx,nblocky,nblockz, ios
 
     write(*,fmt='(2x,"Opening block file: ",a)') block_file
-    open(unit=17,file=block_file)
+    open(unit=17,file=block_file,status='old',iostat=ios)
+    if(ios/=0) call cq_abort("Cannot open the block file "//trim(block_file))
     ! Numbers of blocks in x/y/z
     read(17,*) nblockx,nblocky,nblockz
     read(17,*) nprocs
@@ -681,14 +694,15 @@ contains
     implicit none
 
     ! Local variables
-    integer :: idum, n_evals,i_kp,i_eval, i, i_spin, i_low, i_high
+    integer :: idum, n_evals,i_kp,i_eval, i, i_spin, i_low, i_high, ios
     real(double), dimension(2) :: Emin, Emax
     real(double) :: eval, Eband
     integer, dimension(:), allocatable :: active_bands
     real(double), dimension(:,:),allocatable :: tmp_evals ! Read and store
     character(len=80) :: str, str2
 
-    open(unit=17,file='eigenvalues.dat')
+    open(unit=17,file='eigenvalues.dat',status='old',iostat=ios)
+    if(ios/=0) call cq_abort("Cannot open eigenvalues.dat")
     read(17,*) str,n_evals,str2,idum
     n_bands_total = n_evals
     if(i_job==7 .and. n_bands_active==0) then
@@ -751,6 +765,8 @@ contains
           end do
        end do
        if(flag_wf_range) then
+          if(i_job==9 .and. i_high<i_low) call cq_abort("No eigenvalue in the window of bands written "// &
+               "out (IO.min_wf_E, IO.max_wf_E)")
           write(*,fmt='(2x,"Bands ",I5," to ",I5," were written out by CONQUEST")') i_low, i_high
           n_bands_active = i_high - i_low + 1
        else
@@ -801,13 +817,13 @@ contains
     logical, optional :: check
 
     ! Local variables
-    integer :: i_sf, i_proc, i_kp, i, i_band, i_prim, n_prim, i_glob, i_atom, i_spin, stat
+    integer :: i_sf, i_proc, i_kp, i, i_band, i_prim, n_prim, i_glob, i_atom, i_spin, stat, ios
     real(double) :: eval, mb
     real(double), parameter :: eval_tol = 1.0e-8_double   ! eigenvalues.dat holds 1e-10 Ha
     complex(double_cplx) :: coeff
     character(len=80) :: filename, str
     logical :: chk
-    integer(kind=1), allocatable, dimension(:,:,:,:) :: seen
+    logical, allocatable, dimension(:,:,:,:) :: seen
 
     chk = .false.
     if(present(check)) chk = check
@@ -821,7 +837,7 @@ contains
     evec_coeff = zero
     if(chk) then
        allocate(seen(ni_in_cell, n_bands_active, nkp, nspin))
-       seen = 0
+       seen = .false.
     end if
     if(flag_MatrixFile_BinaryFormat) then
        ! Read coefficients
@@ -832,7 +848,8 @@ contains
              else
                 write(filename,'(a,I0.7,"WF",I0.1,".dat")') trim(stub),i_proc, i_spin
              end if
-             open(unit=17,file=filename,form='unformatted')
+             open(unit=17,file=filename,form='unformatted',status='old',iostat=ios)
+             if(ios/=0) call cq_abort("Cannot open the wavefunction file "//trim(filename))
              do i_kp = 1, nkp
                 read(17) n_prim ! Number of atoms on process
                 do i_band = 1, n_bands_active
@@ -850,7 +867,11 @@ contains
                          read(17) i_atom ! Global number of atom
                          if(i_atom<1 .or. i_atom>ni_in_cell) call cq_abort("Atom index out of range in "// &
                               trim(filename)//": ", i_atom, ni_in_cell)
-                         if(chk) seen(i_atom,i_band,i_kp,i_spin) = seen(i_atom,i_band,i_kp,i_spin) + 1
+                         if(chk) then
+                            if(seen(i_atom,i_band,i_kp,i_spin)) call cq_abort("Wavefunction files: "// &
+                                 "atom repeated (atom, k-point) ", i_atom, i_kp)
+                            seen(i_atom,i_band,i_kp,i_spin) = .true.
+                         end if
                          ! Loop over SFs
                          do i_sf = 1, nsf_species(species_glob(i_atom))
                             read(17) evec_coeff(i_sf, i_atom, i_band, i_kp, i_spin)
@@ -871,7 +892,8 @@ contains
              else
                 write(filename,'(a,I0.7,"WF",I0.1,".dat")') trim(stub),i_proc, i_spin
              end if
-             open(unit=17,file=filename)
+             open(unit=17,file=filename,status='old',iostat=ios)
+             if(ios/=0) call cq_abort("Cannot open the wavefunction file "//trim(filename))
              do i_kp = 1, nkp
                 read(17,*) n_prim ! Number of atoms on process
                 do i_band = 1, n_bands_active
@@ -889,7 +911,11 @@ contains
                          read(17,*) i_atom ! Global number of atom
                          if(i_atom<1 .or. i_atom>ni_in_cell) call cq_abort("Atom index out of range in "// &
                               trim(filename)//": ", i_atom, ni_in_cell)
-                         if(chk) seen(i_atom,i_band,i_kp,i_spin) = seen(i_atom,i_band,i_kp,i_spin) + 1
+                         if(chk) then
+                            if(seen(i_atom,i_band,i_kp,i_spin)) call cq_abort("Wavefunction files: "// &
+                                 "atom repeated (atom, k-point) ", i_atom, i_kp)
+                            seen(i_atom,i_band,i_kp,i_spin) = .true.
+                         end if
                          ! Loop over SFs
                          do i_sf = 1, nsf_species(species_glob(i_atom))
                             read(17,*) evec_coeff(i_sf, i_atom, i_band, i_kp, i_spin)
@@ -908,8 +934,8 @@ contains
           do i_kp = 1, nkp
              do i_band = 1, n_bands_active
                 if(band_active_kp(band_no(i_band), i_kp, i_spin) /= 1) cycle
-                if(any(seen(:,i_band,i_kp,i_spin)/=1)) call cq_abort("Wavefunction files: an atom is "// &
-                     "missing or repeated for band, k-point ", band_no(i_band), i_kp)
+                if(.not.all(seen(:,i_band,i_kp,i_spin))) call cq_abort("Wavefunction files: an atom is "// &
+                     "missing for band, k-point ", band_no(i_band), i_kp)
              end do
           end do
        end do

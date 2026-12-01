@@ -88,6 +88,21 @@ def first_token(value):
     return v.split()[0] if v else ""
 
 
+def string_value(value):
+    """A string value as CONQUEST's fdf_string returns it (IO.Coordinates):
+    everything after the label, without the delimiters of a quoted string,
+    so a file name may contain spaces, quoted or not."""
+    if value is None:
+        return None
+    v = value.strip()
+    if v[:1] in ("'", '"'):
+        end = v.find(v[0], 1)
+        if end < 0:
+            sys.exit(f"Unclosed quote in value {value!r}")
+        return v[1:end]
+    return v
+
+
 def is_true(value):
     tok = first_token(value)
     return tok is not None and tok.lower() in ("t", "true", ".true.", "y", "yes")
@@ -101,7 +116,8 @@ def read_coords(path):
 
     def numbers(line, n, what):
         try:
-            vals = [float(v) for v in line.split()[:n]]
+            # Fortran exponents (1.0D+01) as CONQUEST's list-directed read accepts them
+            vals = [float(v.replace("D", "E").replace("d", "e")) for v in line.split()[:n]]
         except ValueError:
             sys.exit(f"{path}: cannot read {what}: {line.strip()!r}")
         if len(vals) < n or not all(math.isfinite(v) for v in vals):
@@ -227,8 +243,8 @@ def main():
     coord_path = get(keys, "IO.Coordinates")
     if coord_path is None:
         sys.exit("IO.Coordinates not found in " + inp)
-    coord_path = first_token(coord_path)
-    proc_coords = first_token(get(keys, "Process.Coordinates"))
+    coord_path = string_value(coord_path)
+    proc_coords = string_value(get(keys, "Process.Coordinates"))
     if proc_coords is not None and proc_coords != coord_path:
         print(f"Note: Process.Coordinates {proc_coords} in REF is removed; PostProcessCQ "
               "will read the displaced IO.Coordinates file")

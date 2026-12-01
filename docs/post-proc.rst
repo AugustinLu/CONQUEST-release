@@ -502,11 +502,13 @@ The polarisation is defined only modulo the quantum
 structures with the same cell are physical.
 
 **Limitations:** orthorhombic cells (a cell with off-diagonal components,
-or PDB angles other than 90 degrees, is rejected); insulators; PAO basis
-sets (not blips); collinear spin with at least one occupied band in each
+or PDB angles other than 90 degrees, is rejected); insulators; primitive
+PAO basis sets: the job stops for ``Basis.BasisSet blips`` (the
+coefficients are not on the PAOs) and for ``Basis.MultisiteSF T``
+(CONQUEST writes MSSF wavefunctions in the PAO basis, but this has not
+been tested); collinear spin with at least one occupied band in each
 spin channel (a fully polarised insulator with an empty channel is not
-supported); not multi-site support functions (the job stops when
-``Atom.NumberOfSupports`` differs from the number of PAOs).  **Not yet
+supported).  **Not yet
 tested:** spin-polarised calculations and meshes that are not
 Gamma-centred; all
 validation so far used primitive PAOs, no spin and ``Diag.GammaCentred T``.  The
@@ -565,7 +567,7 @@ for the jobs below.
 ::
 
    Process.BerryDirection int (default: 0, all three; 1, 2 or 3 for x, y or z)
-   Process.BerryNumOccupied int (default: 0, count bands below Ef)
+   Process.BerryNumOccupied int (default: 0, count bands below Ef; if set, it is used even when the count changes with k)
    Process.BerryNumOccupiedDown int (default: Process.BerryNumOccupied)
    Process.BerryFile string (default: BerryPolarisation.dat)
    Process.BerryTableMB real (default: 4000; largest memory for storing PAOs on the grid)
@@ -589,8 +591,11 @@ are sampled more finely.  Both need the PAO tables to fit in
 ``Process.BerryTableMB``.  ``analytic`` is ``expand`` with the overlap
 and position matrices calculated as two-centre integrals (Fourier-Bessel
 transforms of the PAOs and real-harmonic coupling coefficients), without
-the real-space grid and without the PAO tables; the wavefunction
-coefficients still come from the CONQUEST run on its grid.  The matrices
+the real-space integration of the matrices and without the PAO tables
+(the block file is still read); the wavefunction coefficients still come
+from the CONQUEST run on its grid.  Its k grid (0.05/bohr) is refined
+when pair distances exceed 20 bohr (PAO cutoffs above 10 bohr); it has
+been checked against the grid only for cutoffs up to 8.1 bohr.  The matrices
 are stored as one block per pair of atoms and lattice image in range.
 The route is recorded in ``BerryPolarisation.dat`` (data file format 3,
 where it is required; format 1 files are still read, format 2 belongs to
@@ -602,7 +607,7 @@ about as the inverse square of the points per string (0.009 e at 8,
 than with ``grid`` or ``matrix`` (it can exceed 1) and is not a measure
 of mesh quality, so the small-overlap warning is given for ``grid`` and
 ``matrix`` only.  These options are experimental: serial, orthorhombic
-cells, primitive PAOs (no multi-site support functions), tested on one
+cells, primitive PAOs, tested on one
 system with angular momenta up to 2 and without spin.
 
 The memory estimate is printed before the calculation and checked
@@ -629,8 +634,9 @@ A data file left by an earlier run is deleted at the start; if
 data file, the job stops instead.  The wavefunction files must belong to
 the run: the eigenvalue stored with each band must match
 ``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
-and k-point; otherwise the job stops.  Fatal input errors give a non-zero
-exit status.
+and k-point; otherwise the job stops, as it does when an input file is
+missing or no band lies in the window written out.  Fatal input errors
+give a non-zero exit status.
 
 Polarisation change and mode effective charge
 ---------------------------------------------
@@ -647,7 +653,11 @@ close to a whole turn wraps to a small one, so small steps along an
 insulating path are a precondition, not something the code can prove.
 All structures must have the same cell, atoms, species and ionic
 charges, spin treatment, k-point mesh, mesh shift and overlap route;
-otherwise the job stops.  The ionic part uses minimum-image displacements.  From
+otherwise the job stops.  The species are also checked against the
+``Conquest_input`` and ion files of the directory where ``dpo`` or
+``bec`` runs, which give the labels in the output: the ionic charges
+must match, and the labels too where the data files record them
+(``SpeciesLabels``, written from 2026-12-01).  The ionic part uses minimum-image displacements.  From
 the total change :math:`\Delta\mathbf{P}` and displacement
 :math:`\Delta\mathbf{u}` the mode effective charge is
 
