@@ -1307,8 +1307,14 @@ contains
           if(fmt_in/=0) call bad("duplicate BerryFormat")
           read(line,*,iostat=ios) key, fmt_in
           if(ios/=0) call bad("unreadable BerryFormat")
+          ! Format 3 (and the Overlap record) come from the release branch's matrix routes
+          if(fmt_in==3) call cq_abort("Berry phase: "//trim(filename)//" has BerryFormat 3, written by "// &
+               "the release branch with Process.BerryOverlap; not supported on the general-cell branch")
           if(fmt_in<1 .or. fmt_in>berry_format) call cq_abort("Berry phase: unknown data file format in "// &
                trim(filename), fmt_in)
+       case('Overlap')
+          call cq_abort("Berry phase: "//trim(filename)//" has an Overlap record, written by the release "// &
+               "branch with Process.BerryOverlap; not supported on the general-cell branch")
        case('Cell')
           ! Format 1: orthorhombic cell lengths along x, y, z
           if(have_cell) call bad("duplicate Cell or Lattice")
@@ -1478,11 +1484,35 @@ contains
        end if
        if(i>1) call check_compatible(runs(1), runs(i))
     end do
-    ! Old data files lack these records; they are then not compared
+    ! Records missing from old data files: compare every file that has them with
+    ! the first such file (check_compatible skips pairs lacking one), as on the
+    ! release branch (4b03ed8e)
+    do i = 1, berry_n_runs
+       if(runs(i)%have_shift) exit
+    end do
+    if(i<=berry_n_runs) then
+       do j = i+1, berry_n_runs
+          if(runs(j)%have_shift .and. any(abs(runs(j)%shift-runs(i)%shift)>1.0e-8_double)) &
+               call cq_abort("Berry phase: different k-point mesh shifts in "//trim(runs(i)%label)// &
+               " and "//trim(runs(j)%label))
+       end do
+    end if
+    do i = 1, berry_n_runs
+       if(runs(i)%have_nocc) exit
+    end do
+    if(i<=berry_n_runs) then
+       do j = i+1, berry_n_runs
+          if(runs(j)%have_nocc) then
+             if(any(runs(j)%nocc(1:runs(j)%nspin)/=runs(i)%nocc(1:runs(j)%nspin))) call cq_abort( &
+                  "Berry phase: different numbers of occupied bands in "//trim(runs(i)%label)// &
+                  " and "//trim(runs(j)%label))
+          end if
+       end do
+    end if
     if(.not.all(runs(:)%have_shift)) call cq_warn("load_runs", "Mesh shift not recorded in some data "// &
-         "files (old format): shifts not compared")
+         "files (old format): those shifts not compared")
     if(.not.all(runs(:)%have_nocc)) call cq_warn("load_runs", "Occupied bands not recorded in some data "// &
-         "files (old format): band counts not compared")
+         "files (old format): those band counts not compared")
     return
   end subroutine load_runs
 
