@@ -505,8 +505,10 @@ structures with the same cell are physical.
 or PDB angles other than 90 degrees, is rejected); insulators; PAO basis
 sets (not blips); collinear spin with at least one occupied band in each
 spin channel (a fully polarised insulator with an empty channel is not
-supported).  **Not yet tested:** multi-site support functions,
-spin-polarised calculations and meshes that are not Gamma-centred; all
+supported); not multi-site support functions (the job stops when
+``Atom.NumberOfSupports`` differs from the number of PAOs).  **Not yet
+tested:** spin-polarised calculations and meshes that are not
+Gamma-centred; all
 validation so far used primitive PAOs, no spin and ``Diag.GammaCentred T``.  The
 method needs a gapped, fully occupied manifold: ``PostProcessCQ`` checks
 only that the same number of bands lies below the Fermi level at every
@@ -590,10 +592,11 @@ transforms of the PAOs and real-harmonic coupling coefficients), without
 the real-space grid and without the PAO tables; the wavefunction
 coefficients still come from the CONQUEST run on its grid.  The matrices
 are stored as one block per pair of atoms and lattice image in range.
-The route is recorded in ``BerryPolarisation.dat`` (data file format 2;
-format 1 files are still read), and ``dpo`` and ``bec`` refuse to combine
-different routes; files from older versions carry no route, and a warning
-is then given.  In a BaTiO\ :sub:`3` test the error of the expansion fell
+The route is recorded in ``BerryPolarisation.dat`` (data file format 3,
+where it is required; format 1 files are still read, format 2 belongs to
+the general-cell branch and is refused), and ``dpo`` and ``bec`` refuse
+to combine different routes; format 1 files without a route give a
+warning.  In a BaTiO\ :sub:`3` test the error of the expansion fell
 about as the inverse square of the points per string (0.009 e at 8,
 0.002 e at 16 points).  With the expansion ``|det M|`` is closer to 1
 than with ``grid`` or ``matrix`` (it can exceed 1) and is not a measure
@@ -621,7 +624,13 @@ against ``Process.BerryMaxMemoryMB`` at each large allocation:
   BaTiO\ :sub:`3` with DZP; they grow as the square of the number of
   radial functions).
 
-A data file left by an earlier run is deleted at the start.
+A data file left by an earlier run is deleted at the start; if
+``Process.BerryFile`` names an existing file that is not a Berry-phase
+data file, the job stops instead.  The wavefunction files must belong to
+the run: the eigenvalue stored with each band must match
+``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
+and k-point; otherwise the job stops.  Fatal input errors give a non-zero
+exit status.
 
 Polarisation change and mode effective charge
 ---------------------------------------------

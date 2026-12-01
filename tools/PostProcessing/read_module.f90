@@ -439,8 +439,7 @@ contains
        allocate(band_no(n_bands_active))
        if (fdf_block('WaveFunctionsOut')) then
           if(1+block_end-block_start<n_bands_active) then
-             write(*,*) "Too few wf no in WaveFunctionsOut: ",1+block_end-block_start,n_bands_active
-             stop
+             call cq_abort("Too few wf no in WaveFunctionsOut: ",1+block_end-block_start,n_bands_active)
           end if
           do i=1,n_bands_active
              read(unit=input_array(block_start+i-1),fmt=*) band_no(i)
@@ -677,6 +676,7 @@ contains
          band_full_to_active, i_job
     use units, ONLY: HaToeV
     use global_module, only: flag_wf_range_Ef, nspin
+    use GenComms, only: cq_abort
 
     implicit none
 
@@ -755,6 +755,10 @@ contains
           n_bands_active = i_high - i_low + 1
        else
           do i_eval=1,n_bands_active
+             if(band_no(i_eval)<1 .or. band_no(i_eval)>n_evals) call cq_abort("Band number in "// &
+                  "WaveFunctionsOut outside 1..number of eigenvalues: ", band_no(i_eval), n_evals)
+             if(count(band_no(1:n_bands_active)==band_no(i_eval))>1) call cq_abort("Band number "// &
+                  "repeated in WaveFunctionsOut: ", band_no(i_eval))
              band_active_kp(band_no(i_eval),:,i_spin) = 1
              band_active_all(band_no(i_eval),i_spin) = 1
              band_full_to_active(band_no(i_eval)) = i_eval
@@ -773,14 +777,20 @@ contains
     !n_bands_active = sum(band_active_all)
   end subroutine read_eigenvalues
 
-  ! Here we will read ALL the bands written out by Conquest (n_bands_active)
-  subroutine read_psi_coeffs(stub)
+  ! Here we will read ALL the bands written out by Conquest (n_bands_active).
+  ! Atom indices from the files are range-checked.  With check (Berry phase)
+  ! the eigenvalue stored with each band must match eigenvalues.dat (so that
+  ! coefficients from another run or structure are refused), every atom must
+  ! appear exactly once per band, k-point and spin, and the coefficient array
+  ! is checked against Process.BerryMaxMemoryMB before it is allocated.
+  subroutine read_psi_coeffs(stub, check)
 
     use datatypes
     use numbers
     use species_module, ONLY: nsf_species
     use global_module, ONLY: ni_in_cell, species_glob, nspin
-    use local, ONLY: nkp, nprocs, n_bands_active, band_active_kp, eigenvalues, evec_coeff, n_bands_active, band_no
+    use local, ONLY: nkp, nprocs, n_bands_active, band_active_kp, eigenvalues, evec_coeff, n_bands_active, band_no, &
+         berry_max_mem_mb
     use io_module, ONLY: flag_MatrixFile_BinaryFormat
     use GenComms, ONLY: cq_abort
 
@@ -788,16 +798,31 @@ contains
 
     ! Passed variables
     character(len=*) :: stub
+    logical, optional :: check
 
     ! Local variables
-    integer :: i_sf, i_proc, i_kp, i, i_band, i_prim, n_prim, i_glob, i_atom, i_spin
-    real(double) :: eval
+    integer :: i_sf, i_proc, i_kp, i, i_band, i_prim, n_prim, i_glob, i_atom, i_spin, stat
+    real(double) :: eval, mb
+    real(double), parameter :: eval_tol = 1.0e-8_double   ! eigenvalues.dat holds 1e-10 Ha
     complex(double_cplx) :: coeff
     character(len=80) :: filename, str
+    logical :: chk
+    integer(kind=1), allocatable, dimension(:,:,:,:) :: seen
 
+    chk = .false.
+    if(present(check)) chk = check
     ! Allocate space
-    allocate(evec_coeff(maxval(nsf_species), ni_in_cell, n_bands_active, nkp, nspin))
+    mb = 16.0_double*real(maxval(nsf_species),double)*real(ni_in_cell,double)*real(n_bands_active,double)* &
+         real(nkp,double)*real(nspin,double)/1.0e6_double
+    if(chk .and. berry_max_mem_mb>zero .and. mb>berry_max_mem_mb) call cq_abort("Wavefunction "// &
+         "coefficients (MB) exceed Process.BerryMaxMemoryMB ", mb, berry_max_mem_mb)
+    allocate(evec_coeff(maxval(nsf_species), ni_in_cell, n_bands_active, nkp, nspin), STAT=stat)
+    if(stat/=0) call cq_abort("Cannot allocate the wavefunction coefficients (MB) ", mb)
     evec_coeff = zero
+    if(chk) then
+       allocate(seen(ni_in_cell, n_bands_active, nkp, nspin))
+       seen = 0
+    end if
     if(flag_MatrixFile_BinaryFormat) then
        ! Read coefficients
        do i_spin = 1, nspin
@@ -815,9 +840,17 @@ contains
                       read(17) i, eval
                       if(i/=band_no(i_band)) call cq_abort("Wavefunction file does not match the "// &
                            "bands expected from WaveFunctionsOut/IO.maxnoWF: file, expected ", i, band_no(i_band))
+                      if(chk) then
+                         if(abs(eval-eigenvalues(i,i_kp,i_spin))>eval_tol) call cq_abort("Wavefunction "// &
+                              "file "//trim(filename)//" does not belong to this run: its eigenvalue differs "// &
+                              "from eigenvalues.dat (Ha) ", eval, eigenvalues(i,i_kp,i_spin))
+                      end if
                       ! Loop over primary atoms
                       do i_prim = 1, n_prim
                          read(17) i_atom ! Global number of atom
+                         if(i_atom<1 .or. i_atom>ni_in_cell) call cq_abort("Atom index out of range in "// &
+                              trim(filename)//": ", i_atom, ni_in_cell)
+                         if(chk) seen(i_atom,i_band,i_kp,i_spin) = seen(i_atom,i_band,i_kp,i_spin) + 1
                          ! Loop over SFs
                          do i_sf = 1, nsf_species(species_glob(i_atom))
                             read(17) evec_coeff(i_sf, i_atom, i_band, i_kp, i_spin)
@@ -846,9 +879,17 @@ contains
                       read(17,*) i, eval
                       if(i/=band_no(i_band)) call cq_abort("Wavefunction file does not match the "// &
                            "bands expected from WaveFunctionsOut/IO.maxnoWF: file, expected ", i, band_no(i_band))
+                      if(chk) then
+                         if(abs(eval-eigenvalues(i,i_kp,i_spin))>eval_tol) call cq_abort("Wavefunction "// &
+                              "file "//trim(filename)//" does not belong to this run: its eigenvalue differs "// &
+                              "from eigenvalues.dat (Ha) ", eval, eigenvalues(i,i_kp,i_spin))
+                      end if
                       ! Loop over primary atoms
                       do i_prim = 1, n_prim
                          read(17,*) i_atom ! Global number of atom
+                         if(i_atom<1 .or. i_atom>ni_in_cell) call cq_abort("Atom index out of range in "// &
+                              trim(filename)//": ", i_atom, ni_in_cell)
+                         if(chk) seen(i_atom,i_band,i_kp,i_spin) = seen(i_atom,i_band,i_kp,i_spin) + 1
                          ! Loop over SFs
                          do i_sf = 1, nsf_species(species_glob(i_atom))
                             read(17,*) evec_coeff(i_sf, i_atom, i_band, i_kp, i_spin)
@@ -861,6 +902,19 @@ contains
           end do! nprocs processes
        end do ! i_spin = nspin
     end if ! Binary format
+    if(chk) then
+       ! Every atom once for every band read (bands inactive at a k-point stay 0)
+       do i_spin = 1, nspin
+          do i_kp = 1, nkp
+             do i_band = 1, n_bands_active
+                if(band_active_kp(band_no(i_band), i_kp, i_spin) /= 1) cycle
+                if(any(seen(:,i_band,i_kp,i_spin)/=1)) call cq_abort("Wavefunction files: an atom is "// &
+                     "missing or repeated for band, k-point ", band_no(i_band), i_kp)
+             end do
+          end do
+       end do
+       deallocate(seen)
+    end if
   end subroutine read_psi_coeffs
 
   subroutine allocate_species_vars

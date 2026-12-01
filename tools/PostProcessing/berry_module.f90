@@ -105,7 +105,10 @@ module berry
   real(double), allocatable, dimension(:,:), save :: Xblk
   complex(double_cplx), allocatable, dimension(:,:), save :: Eblk
 
-  integer, parameter :: berry_format = 2           ! 2: Overlap record (format 1 files are still read)
+  ! Data file format: 1 (no Overlap record, or an optional one), 3 (Overlap
+  ! required).  Format 2 is the general-cell branch's (Lattice record) and is
+  ! refused here.
+  integer, parameter :: berry_format = 3
   real(double), parameter :: kmatch_tol = 1.0e-3_double     ! fractional k tolerance
   real(double), parameter :: string_spread_warn = 0.25_double ! in units of 2pi
   real(double), parameter :: step_warn = 0.25_double          ! in units of 2pi
@@ -162,7 +165,9 @@ contains
     character(len=*), parameter :: sub_name = "process_berry"
 
     call check_serial
-    ! A data file from an earlier run must not survive a failed run
+    ! A data file from an earlier run must not survive a failed run; any other
+    ! file at that path is left alone and the job stops
+    call check_berry_output(trim(berry_file))
     call remove_file(trim(berry_file))
     cell = (/r_super_x, r_super_y, r_super_z/)
     npts = (/nptsx, nptsy, nptsz/)
@@ -178,7 +183,7 @@ contains
     call set_prefac(9)
     call set_prefac_real(9)
     call read_eigenvalues
-    call read_psi_coeffs("Process")
+    call read_psi_coeffs("Process", check=.true.)
     write(*,fmt='(/2x,"Berry-phase polarisation (King-Smith & Vanderbilt)")')
     write(*,fmt='(4x,"Cell (bohr):             ",3f14.8)') cell
     write(*,fmt='(4x,"Grid points:             ",3i8)') npts
@@ -2077,7 +2082,6 @@ contains
     character(len=*), intent(in) :: filename
 
     integer :: lun, i, idum, alpha, nstr, ios, fmt_in
-    real(double) :: extra
     character(len=512) :: line
     character(len=32) :: key, val
     logical :: exists, have_cell, have_nspin, have_sf, have_mesh, have_shift, have_atoms, have_nocc
@@ -2109,6 +2113,8 @@ contains
        if(len_trim(line)==0) cycle
        if(line(1:1)=='#') cycle
        key = ' '
+       ! A '/' ends a list-directed read early and would leave values unset
+       if(index(line,'/')>0) call bad("'/' in record: "//trim(line))
        read(line,*,iostat=ios) key
        if(ios/=0 .or. len_trim(key)==0) call bad("unreadable keyword line: "//trim(line))
        if(fmt_in==0 .and. trim(key)/='BerryFormat') &
@@ -2116,12 +2122,16 @@ contains
        select case(trim(key))
        case('BerryFormat')
           if(fmt_in/=0) call bad("duplicate BerryFormat")
+          call fields(2)
           read(line,*,iostat=ios) key, fmt_in
           if(ios/=0) call bad("unreadable BerryFormat")
-          if(fmt_in<1 .or. fmt_in>berry_format) call cq_abort("Berry phase: unknown data file format in "// &
+          if(fmt_in==2) call bad("format 2 is written by the general-cell branch (Lattice record) or by a "// &
+               "prototype build of 2026-12-01; rerun pol with this version")
+          if(fmt_in/=1 .and. fmt_in/=berry_format) call cq_abort("Berry phase: unknown data file format in "// &
                trim(filename), fmt_in)
        case('Cell')
           if(have_cell) call bad("duplicate Cell")
+          call fields(4)
           read(line,*,iostat=ios) key, run%cell
           if(ios/=0 .or. .not.all(finite(run%cell))) call bad("unreadable Cell")
           if(any(run%cell<=zero)) call bad("cell lengths must be positive")
@@ -2129,12 +2139,14 @@ contains
           have_cell = .true.
        case('NSpin')
           if(have_nspin) call bad("duplicate NSpin")
+          call fields(2)
           read(line,*,iostat=ios) key, run%nspin
           if(ios/=0 .or. run%nspin<1 .or. run%nspin>2) call bad("NSpin must be 1 or 2")
           have_nspin = .true.
        case('SpinFactor')
           if(have_sf) call bad("duplicate SpinFactor")
           if(.not.have_nspin) call bad("SpinFactor before NSpin")
+          call fields(2)
           read(line,*,iostat=ios) key, run%spin_factor
           if(ios/=0 .or. .not.finite(run%spin_factor)) call bad("unreadable SpinFactor")
           if(abs(run%spin_factor-real(3-run%nspin,double))>1.0e-8_double) &
@@ -2142,45 +2154,49 @@ contains
           have_sf = .true.
        case('Mesh')
           if(have_mesh) call bad("duplicate Mesh")
+          call fields(4)
           read(line,*,iostat=ios) key, run%mesh
           if(ios/=0 .or. any(run%mesh<1)) call bad("Mesh must hold three positive integers")
           have_mesh = .true.
        case('Shift')
           if(have_shift) call bad("duplicate Shift")
+          call fields(4)
           read(line,*,iostat=ios) key, run%shift
           if(ios/=0 .or. .not.all(finite(run%shift))) call bad("unreadable Shift")
           have_shift = .true.
        case('NOcc')
           if(have_nocc) call bad("duplicate NOcc")
           if(.not.have_nspin) call bad("NOcc before NSpin")
+          call fields(1+run%nspin)
           read(line,*,iostat=ios) key, run%nocc(1:run%nspin)
           if(ios/=0 .or. any(run%nocc(1:run%nspin)<1)) call bad("NOcc must hold one positive integer per spin")
           have_nocc = .true.
        case('Overlap')
           if(len_trim(run%overlap)>0) call bad("duplicate Overlap")
+          call fields(2)
           read(line,*,iostat=ios) key, val
           if(ios/=0) call bad("unreadable Overlap")
           if(trim(val)/='grid' .and. trim(val)/='matrix' .and. trim(val)/='expand' .and. &
                trim(val)/='analytic') call bad("Overlap must be grid, matrix, expand or analytic")
           run%overlap = val
-          read(line,*,iostat=ios) key, val, key
-          if(ios==0) call bad("extra text after Overlap")
        case('NAtoms')
           if(run%natoms/=0) call bad("duplicate NAtoms")
+          call fields(2)
           read(line,*,iostat=ios) key, run%natoms
           if(ios/=0 .or. run%natoms<1) call bad("NAtoms must be a positive integer")
           allocate(run%species(run%natoms), run%zion(run%natoms), run%pos(3,run%natoms))
        case('Atoms')
           if(run%natoms==0) call bad("Atoms before NAtoms")
           if(have_atoms) call bad("duplicate Atoms block")
+          call fields(1)
           do i = 1, run%natoms
              ! One record per atom, exactly six fields
              read(lun,'(a)',iostat=ios) line
              if(ios/=0) call bad("truncated Atoms block")
+             if(index(line,'/')>0) call bad("'/' in Atoms block")
+             call fields(6)
              read(line,*,iostat=ios) idum, run%species(i), run%zion(i), run%pos(:,i)
              if(ios/=0) call bad("unreadable line in Atoms block")
-             read(line,*,iostat=ios) idum, run%species(i), run%zion(i), run%pos(:,i), extra
-             if(ios==0) call bad("extra field in Atoms block")
              if(idum/=i .or. run%species(i)<1) call bad("bad atom index or species in Atoms block")
              if(.not.finite(run%zion(i)) .or. .not.all(finite(run%pos(:,i)))) &
                   call bad("non-finite value in Atoms block")
@@ -2188,6 +2204,7 @@ contains
           have_atoms = .true.
        case('Direction')
           if(.not.(have_nspin .and. have_mesh)) call bad("Direction before NSpin or Mesh")
+          call fields(3)
           read(line,*,iostat=ios) key, alpha, nstr
           if(ios/=0) call bad("unreadable Direction line")
           if(alpha<1 .or. alpha>3) call bad("Direction index must be 1, 2 or 3")
@@ -2200,10 +2217,10 @@ contains
              ! One record per string: k_perp(2) and one phase per spin
              read(lun,'(a)',iostat=ios) line
              if(ios/=0) call bad("truncated string list")
+             if(index(line,'/')>0) call bad("'/' in string list")
+             call fields(2+run%nspin)
              read(line,*,iostat=ios) run%dir(alpha)%kperp(:,i), run%dir(alpha)%x(i,1:run%nspin)
              if(ios/=0) call bad("unreadable line in string list")
-             read(line,*,iostat=ios) run%dir(alpha)%kperp(:,i), run%dir(alpha)%x(i,1:run%nspin), extra
-             if(ios==0) call bad("extra field in string list")
              if(.not.all(finite(run%dir(alpha)%kperp(:,i))) .or. &
                   .not.all(finite(run%dir(alpha)%x(i,1:run%nspin)))) call bad("non-finite string phase")
           end do
@@ -2218,6 +2235,7 @@ contains
     if(.not.(have_cell .and. have_nspin .and. have_sf .and. have_mesh .and. have_atoms)) &
          call bad("missing Cell, NSpin, SpinFactor, Mesh or Atoms")
     if(.not.any(have_dir)) call bad("no Direction data")
+    if(fmt_in>=3 .and. len_trim(run%overlap)==0) call bad("Overlap record missing (required from format 3)")
     run%have_nocc = have_nocc
     run%have_shift = have_shift
     return
@@ -2228,6 +2246,21 @@ contains
       character(len=*), intent(in) :: msg
       call cq_abort("Berry phase: invalid data file "//trim(filename)//": "//msg)
     end subroutine bad
+
+    ! The current record must hold exactly n fields (blanks or commas separate)
+    subroutine fields(n)
+      integer, intent(in) :: n
+      integer :: k, nf
+      logical :: in_field, sep
+      nf = 0
+      in_field = .false.
+      do k = 1, len_trim(line)
+         sep = line(k:k)==' ' .or. line(k:k)==',' .or. line(k:k)==char(9)
+         if(.not.sep .and. .not.in_field) nf = nf + 1
+         in_field = .not.sep
+      end do
+      if(nf/=n) call bad("wrong number of fields in record: "//trim(line))
+    end subroutine fields
 
     elemental logical function finite(v)
       real(double), intent(in) :: v
@@ -2898,6 +2931,33 @@ contains
   ! -----------------------------------------------------------
   ! Subroutine remove_file
   ! -----------------------------------------------------------
+  subroutine check_berry_output(filename)
+
+    use input_module, only: io_assign, io_close
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    character(len=*), intent(in) :: filename
+
+    integer :: lun, ios
+    logical :: exists
+    character(len=80) :: first
+
+    inquire(file=filename, exist=exists)
+    if(.not.exists) return
+    first = ' '
+    call io_assign(lun)
+    open(unit=lun, file=filename, status='old', iostat=ios)
+    if(ios==0) read(lun,'(a)',iostat=ios) first
+    close(unit=lun)
+    call io_close(lun)
+    if(index(first,'# CONQUEST PostProcessCQ Berry-phase polarisation data')/=1) call cq_abort( &
+         "Berry phase: Process.BerryFile names an existing file that is not a Berry-phase data file; "// &
+         "not overwriting "//filename)
+    return
+  end subroutine check_berry_output
+
   subroutine remove_file(filename)
 
     use input_module, only: io_assign, io_close
