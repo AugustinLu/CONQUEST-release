@@ -86,6 +86,19 @@ module berry
   type(pao_table), allocatable, dimension(:), save :: tables
   logical, save :: tables_built = .false.
 
+  ! Matrix route (Process.BerryOverlap matrix or expand): two-centre matrices
+  ! between the PAOs of atom a (at tau_a) and atom b in image L (at tau_b + L),
+  ! integrated on the grid from the PAO tables; basis index boff(a)+nu.
+  !   Smat(:,:,iL)       = <phi_a|phi_bL>
+  !   Xmat(:,:,iL,gamma) = <phi_a|(r - tau_a)_gamma|phi_bL>
+  !   Emat(:,:,iL,alpha) = <phi_a|exp(-i dk_alpha.(r - R_m))|phi_bL>, R_m = (tau_a + tau_b + L)/2
+  integer, save :: nb = 0
+  integer, dimension(3), save :: lmin, nl
+  integer, allocatable, dimension(:), save :: boff
+  real(double), allocatable, dimension(:,:,:), save :: Smat
+  real(double), allocatable, dimension(:,:,:,:), save :: Xmat
+  complex(double_cplx), allocatable, dimension(:,:,:,:), save :: Emat
+
   integer, parameter :: berry_format = 1
   real(double), parameter :: kmatch_tol = 1.0e-3_double     ! fractional k tolerance
   real(double), parameter :: string_spread_warn = 0.25_double ! in units of 2pi
@@ -116,7 +129,7 @@ contains
 
     use numbers
     use local, only: nptsx, nptsy, nptsz, grid_x, grid_y, grid_z, &
-         berry_mp, berry_mp_shift, berry_direction, berry_file, berry_table_mb, berry_max_mem_mb, evec_coeff
+         berry_mp, berry_mp_shift, berry_direction, berry_file, berry_table_mb, berry_max_mem_mb, evec_coeff, berry_overlap
     use global_module, only: nspin, ni_in_cell, atom_coord, species_glob
     use species_module, only: charge
     use dimens, only: r_super_x, r_super_y, r_super_z
@@ -136,7 +149,10 @@ contains
     real(double), dimension(3) :: cell, dg
     real(double), allocatable, dimension(:,:) :: fmesh
     real(double) :: gpv, sum_arg, arg, logabs, min_logabs, x, mem_psi, mem_coef
+    real(double), dimension(3) :: k_first, k_cur, k_nxt, dkvec
+    logical :: use_matrix
     complex(double_cplx), allocatable, dimension(:,:) :: psi_first, psi_cur, psi_nxt
+    complex(double_cplx), allocatable, dimension(:,:) :: C_first, C_cur, C_nxt
     character(len=*), parameter :: sub_name = "process_berry"
 
     call check_serial
@@ -186,8 +202,19 @@ contains
     run%shift = berry_mp_shift
     run%have_nocc = .true.
     run%have_shift = .true.
-    allocate(psi_first(nmax,ngrid), psi_cur(nmax,ngrid), psi_nxt(nmax,ngrid), STAT=stat)
-    if(stat/=0) call cq_abort("Berry phase: cannot allocate wavefunctions on grid ",nmax,ngrid)
+    use_matrix = berry_overlap/='grid'
+    if(use_matrix) then
+       ! Overlaps from two-centre matrices and coefficients: no wavefunctions on the grid
+       if(.not.tables_built) call cq_abort("Berry phase: Process.BerryOverlap "//trim(berry_overlap)// &
+            " needs the PAO tables; raise Process.BerryTableMB")
+       call build_pair_matrices(berry_overlap=='matrix', berry_overlap=='expand', cell, gpv)
+       allocate(C_first(nb,nmax), C_cur(nb,nmax), C_nxt(nb,nmax))
+       allocate(psi_first(1,1), psi_cur(1,1), psi_nxt(1,1))
+    else
+       allocate(psi_first(nmax,ngrid), psi_cur(nmax,ngrid), psi_nxt(nmax,ngrid), STAT=stat)
+       if(stat/=0) call cq_abort("Berry phase: cannot allocate wavefunctions on grid ",nmax,ngrid)
+    end if
+    write(*,fmt='(4x,"Overlaps between k-points: ",a)') trim(berry_overlap)
     do alpha = 1, 3
        if(berry_direction/=0 .and. berry_direction/=alpha) cycle
        p1 = 1 + mod(alpha,3)
@@ -215,6 +242,31 @@ contains
                 end do
                 run%dir(alpha)%kperp(1,i_str) = fmesh(p1,string_pt(1))
                 run%dir(alpha)%kperp(2,i_str) = fmesh(p2,string_pt(1))
+                if(use_matrix) then
+                   dkvec = zero
+                   dkvec(alpha) = twopi/(real(J_a,double)*cell(alpha))
+                   call coef_matrix(kfile(string_pt(1)), kconj(string_pt(1)), i_spin, nocc(i_spin), &
+                        C_first, k_first)
+                   C_cur(:,1:nocc(i_spin)) = C_first(:,1:nocc(i_spin))
+                   k_cur = k_first
+                   sum_arg = zero
+                   min_logabs = BIG
+                   do j = 1, J_a
+                      if(j<J_a) then
+                         call coef_matrix(kfile(string_pt(j+1)), kconj(string_pt(j+1)), i_spin, &
+                              nocc(i_spin), C_nxt, k_nxt)
+                      else ! Close the string with the coefficients (and k) of the first point
+                         C_nxt(:,1:nocc(i_spin)) = C_first(:,1:nocc(i_spin))
+                         k_nxt = k_first
+                      end if
+                      call matrix_overlap_phase(C_cur, k_cur, C_nxt, k_nxt, dkvec, alpha, &
+                           nocc(i_spin), berry_overlap=='expand', arg, logabs)
+                      C_cur(:,1:nocc(i_spin)) = C_nxt(:,1:nocc(i_spin))
+                      k_cur = k_nxt
+                      sum_arg = sum_arg + arg
+                      min_logabs = min(min_logabs, logabs)
+                   end do
+                else
                 call build_psi(kfile(string_pt(1)), kconj(string_pt(1)), i_spin, nocc(i_spin), &
                      nmax, ngrid, psi_first)
                 psi_cur = psi_first
@@ -234,6 +286,7 @@ contains
                    sum_arg = sum_arg + arg
                    min_logabs = min(min_logabs, logabs)
                 end do
+                end if
                 x = -sum_arg/twopi
                 x = x - floor(x + half)
                 run%dir(alpha)%x(i_str,i_spin) = x
@@ -251,6 +304,7 @@ contains
        deallocate(string_pt)
     end do
     deallocate(psi_first, psi_cur, psi_nxt)
+    if(use_matrix) deallocate(C_first, C_cur, C_nxt)
     ! Atoms
     run%natoms = ni_in_cell
     allocate(run%species(ni_in_cell), run%zion(ni_in_cell), run%pos(3,ni_in_cell))
@@ -749,18 +803,291 @@ contains
     ! MT(i,j) = sum_r Bp(i,r) conjg(psiA(j,r)) = M(j,i)
     call zgemm('N','C', n, n, ngrid, cmplx(gpv,zero,double_cplx), Bp, n, psiA, nmax, &
          cmplx(zero,zero,double_cplx), MT, n)
-    call zgetrf(n, n, MT, n, ipiv, info)
+    call det_phase(MT, n, arg, logabs)
+    deallocate(ph, Bp, MT, ipiv)
+    return
+  end subroutine overlap_phase
+
+  ! -----------------------------------------------------------
+  ! Subroutine build_pair_matrices
+  ! -----------------------------------------------------------
+  !
+  ! Two-centre matrices of the matrix route, integrated on the grid from the
+  ! PAO tables.  At a home grid point every pair of table entries (atom a in
+  ! image s_a, atom b in image s_b) contributes to the pair (a, b) with the
+  ! lattice vector L = (s_a - s_b).cell between them; the position relative
+  ! to atom a is the unwrapped grid position minus tau_a.  Summing over the
+  ! home points of the cell gives the all-space integrals.
+  !
+  subroutine build_pair_matrices(want_e, want_x, cell, gpv)
+
+    use numbers
+    use local, only: nptsx, nptsy, nptsz, grid_x, grid_y, grid_z, berry_mp
+    use global_module, only: ni_in_cell, atom_coord
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    logical, intent(in) :: want_e, want_x
+    real(double), dimension(3), intent(in) :: cell
+    real(double), intent(in) :: gpv
+
+    integer :: a, b, n, m, g, p, q, ngrid, ntot, iL, nltot, nu, mu, ia, ib, alpha, stat
+    integer, dimension(3) :: smin, smax, L, home
+    integer, allocatable, dimension(:) :: start, ent_atom, ent_pt, fill
+    real(double), dimension(3) :: dg, rg, ra, d, dk
+    real(double) :: w, mbytes
+    complex(double_cplx), dimension(3) :: ph
+
+    dg = (/grid_x, grid_y, grid_z/)
+    ngrid = nptsx*nptsy*nptsz
+    allocate(boff(ni_in_cell))
+    nb = 0
+    smin = huge(1)
+    smax = -huge(1)
+    ntot = 0
+    do a = 1, ni_in_cell
+       boff(a) = nb
+       nb = nb + tables(a)%npao
+       ntot = ntot + tables(a)%npts
+       smin = min(smin, minval(tables(a)%shift(:,1:tables(a)%npts),dim=2))
+       smax = max(smax, maxval(tables(a)%shift(:,1:tables(a)%npts),dim=2))
+    end do
+    lmin = smin - smax
+    nl = 2*(smax - smin) + 1
+    nltot = product(nl)
+    mbytes = real(nb,double)**2*real(nltot,double)*8.0_double/1.0e6_double
+    if(want_x) mbytes = mbytes*4.0_double
+    if(want_e) mbytes = mbytes + 6.0_double*real(nb,double)**2*real(nltot,double)*8.0_double/1.0e6_double
+    write(*,fmt='(4x,"Matrix route: ",i6," basis functions, ",i6," lattice vectors, matrices ",f10.1," MB")') &
+         nb, nltot, mbytes
+    allocate(Smat(nb,nb,nltot), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the pair matrices ", nb, nltot)
+    Smat = zero
+    if(want_x) then
+       allocate(Xmat(nb,nb,nltot,3))
+       Xmat = zero
+    end if
+    if(want_e) then
+       allocate(Emat(nb,nb,nltot,3))
+       Emat = cmplx(zero,zero,double_cplx)
+    end if
+    do alpha = 1, 3
+       dk(alpha) = twopi/(real(berry_mp(alpha),double)*cell(alpha))
+    end do
+    ! Table entries grouped by home grid point
+    allocate(start(ngrid+1), fill(ngrid), ent_atom(ntot), ent_pt(ntot))
+    start = 0
+    do a = 1, ni_in_cell
+       do n = 1, tables(a)%npts
+          start(tables(a)%idx(n)+1) = start(tables(a)%idx(n)+1) + 1
+       end do
+    end do
+    start(1) = 1
+    do g = 1, ngrid
+       start(g+1) = start(g+1) + start(g)
+    end do
+    fill = start(1:ngrid)
+    do a = 1, ni_in_cell
+       do n = 1, tables(a)%npts
+          g = tables(a)%idx(n)
+          ent_atom(fill(g)) = a
+          ent_pt(fill(g)) = n
+          fill(g) = fill(g) + 1
+       end do
+    end do
+    do g = 1, ngrid
+       home(1) = mod(g-1, nptsx)
+       home(2) = mod((g-1)/nptsx, nptsy)
+       home(3) = (g-1)/(nptsx*nptsy)
+       rg = dg*real(home,double)
+       do p = start(g), start(g+1)-1
+          a = ent_atom(p)
+          n = ent_pt(p)
+          ra = rg + cell*real(tables(a)%shift(:,n),double) - atom_coord(:,a)
+          do q = start(g), start(g+1)-1
+             b = ent_atom(q)
+             m = ent_pt(q)
+             L = tables(a)%shift(:,n) - tables(b)%shift(:,m)
+             iL = 1 + (L(1)-lmin(1)) + nl(1)*((L(2)-lmin(2)) + nl(2)*(L(3)-lmin(3)))
+             if(want_e) then
+                d = atom_coord(:,b) + cell*real(L,double) - atom_coord(:,a)
+                do alpha = 1, 3
+                   ph(alpha) = cmplx(cos(dk(alpha)*(ra(alpha)-half*d(alpha))), &
+                        -sin(dk(alpha)*(ra(alpha)-half*d(alpha))), double_cplx)
+                end do
+             end if
+             do mu = 1, tables(b)%npao
+                ib = boff(b) + mu
+                do nu = 1, tables(a)%npao
+                   ia = boff(a) + nu
+                   w = gpv*tables(a)%val(nu,n)*tables(b)%val(mu,m)
+                   Smat(ia,ib,iL) = Smat(ia,ib,iL) + w
+                   if(want_x) Xmat(ia,ib,iL,:) = Xmat(ia,ib,iL,:) + w*ra
+                   if(want_e) Emat(ia,ib,iL,:) = Emat(ia,ib,iL,:) + w*ph
+                end do
+             end do
+          end do
+       end do
+    end do
+    deallocate(start, fill, ent_atom, ent_pt)
+    return
+  end subroutine build_pair_matrices
+
+  ! -----------------------------------------------------------
+  ! Subroutine coef_matrix
+  ! -----------------------------------------------------------
+  !
+  ! Coefficients C(basis, band) of the occupied bands at a mesh point and the
+  ! Bloch vector they belong to: the file k-point, or minus it (complex
+  ! conjugate coefficients) for a time-reversed point.
+  !
+  subroutine coef_matrix(i_kp, conj, i_spin, nocc, C, kvec)
+
+    use numbers
+    use local, only: evec_coeff, kx, ky, kz, band_full_to_active
+    use global_module, only: ni_in_cell
+
+    implicit none
+
+    integer, intent(in) :: i_kp, i_spin, nocc
+    logical, intent(in) :: conj
+    complex(double_cplx), dimension(:,:), intent(out) :: C
+    real(double), dimension(3), intent(out) :: kvec
+
+    integer :: a, ib, np
+
+    do ib = 1, nocc
+       do a = 1, ni_in_cell
+          np = tables(a)%npao
+          C(boff(a)+1:boff(a)+np, ib) = evec_coeff(1:np, a, band_full_to_active(ib), i_kp, i_spin)
+       end do
+    end do
+    kvec = (/kx(i_kp), ky(i_kp), kz(i_kp)/)
+    if(conj) then
+       C(:,1:nocc) = conjg(C(:,1:nocc))
+       kvec = -kvec
+    end if
+    return
+  end subroutine coef_matrix
+
+  ! -----------------------------------------------------------
+  ! Subroutine matrix_overlap_phase
+  ! -----------------------------------------------------------
+  !
+  ! M = C1^H A C2 with, for Bloch vectors k1 and k2 of the coefficients and
+  ! the mesh step dk,
+  !   A(a nu, b mu) = exp(-i(k1+dk/2).tau_a) exp(i(k2-dk/2).tau_b)
+  !                   sum_L exp(i(k2-dk/2).L) E(a nu, b mu; L)
+  ! where E = <phi_a|exp(-i dk.(r-R_m))|phi_bL> (matrix) or its first-order
+  ! expansion S - i dk.(X - d S/2), d = tau_b + L - tau_a, as in Eq. (85) of
+  ! Soler et al., J. Phys.: Condens. Matter 14, 2745 (2002) (expand).
+  ! Returns arg det M and ln|det M|.
+  !
+  subroutine matrix_overlap_phase(C1, k1, C2, k2, dk, alpha, n, expand, arg, logabs)
+
+    use numbers
+    use dimens, only: r_super_x, r_super_y, r_super_z
+    use global_module, only: ni_in_cell, atom_coord
+
+    implicit none
+
+    complex(double_cplx), dimension(:,:), intent(in) :: C1, C2
+    real(double), dimension(3), intent(in) :: k1, k2, dk
+    integer, intent(in) :: alpha, n
+    logical, intent(in) :: expand
+    real(double), intent(out) :: arg, logabs
+
+    integer :: a, b, iL, l1, l2, l3, i1, i2, j1, j2
+    integer, dimension(3) :: L
+    real(double), dimension(3) :: cell, kb, d
+    real(double) :: t
+    complex(double_cplx) :: ph
+    complex(double_cplx), allocatable, dimension(:,:) :: Ak, Wk, Mk
+
+    cell = (/r_super_x, r_super_y, r_super_z/)
+    kb = k2 - half*dk
+    allocate(Ak(nb,nb), Wk(nb,n), Mk(n,n))
+    Ak = cmplx(zero,zero,double_cplx)
+    iL = 0
+    do l3 = 0, nl(3)-1
+       do l2 = 0, nl(2)-1
+          do l1 = 0, nl(1)-1
+             iL = iL + 1
+             L = lmin + (/l1,l2,l3/)
+             t = dot_product(kb, cell*real(L,double))
+             ph = cmplx(cos(t),sin(t),double_cplx)
+             if(.not.expand) then
+                Ak = Ak + ph*Emat(:,:,iL,alpha)
+             else
+                do b = 1, ni_in_cell
+                   j1 = boff(b) + 1
+                   j2 = boff(b) + tables(b)%npao
+                   do a = 1, ni_in_cell
+                      i1 = boff(a) + 1
+                      i2 = boff(a) + tables(a)%npao
+                      d = atom_coord(:,b) + cell*real(L,double) - atom_coord(:,a)
+                      Ak(i1:i2,j1:j2) = Ak(i1:i2,j1:j2) + ph*cmplx(Smat(i1:i2,j1:j2,iL), &
+                           -dk(alpha)*(Xmat(i1:i2,j1:j2,iL,alpha) - half*d(alpha)*Smat(i1:i2,j1:j2,iL)), &
+                           double_cplx)
+                   end do
+                end do
+             end if
+          end do
+       end do
+    end do
+    ! Atom phases
+    do a = 1, ni_in_cell
+       t = -dot_product(k1 + half*dk, atom_coord(:,a))
+       Ak(boff(a)+1:boff(a)+tables(a)%npao,:) = cmplx(cos(t),sin(t),double_cplx)* &
+            Ak(boff(a)+1:boff(a)+tables(a)%npao,:)
+    end do
+    do b = 1, ni_in_cell
+       t = dot_product(kb, atom_coord(:,b))
+       Ak(:,boff(b)+1:boff(b)+tables(b)%npao) = cmplx(cos(t),sin(t),double_cplx)* &
+            Ak(:,boff(b)+1:boff(b)+tables(b)%npao)
+    end do
+    ! Mk = C1^H Ak C2
+    call zgemm('N','N', nb, n, nb, cmplx(one,zero,double_cplx), Ak, nb, C2, size(C2,1), &
+         cmplx(zero,zero,double_cplx), Wk, nb)
+    call zgemm('C','N', n, n, nb, cmplx(one,zero,double_cplx), C1, size(C1,1), Wk, nb, &
+         cmplx(zero,zero,double_cplx), Mk, n)
+    call det_phase(Mk, n, arg, logabs)
+    deallocate(Ak, Wk, Mk)
+    return
+  end subroutine matrix_overlap_phase
+
+  ! -----------------------------------------------------------
+  ! Subroutine det_phase
+  ! -----------------------------------------------------------
+  !
+  ! arg det M (with pivot parity) and ln|det M| from the LU decomposition
+  !
+  subroutine det_phase(M, n, arg, logabs)
+
+    use numbers
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    integer, intent(in) :: n
+    complex(double_cplx), dimension(n,n), intent(inout) :: M
+    real(double), intent(out) :: arg, logabs
+
+    integer :: i, info
+    integer, dimension(n) :: ipiv
+
+    call zgetrf(n, n, M, n, ipiv, info)
     if(info/=0) call cq_abort("Berry phase: singular overlap matrix between neighbouring k-points ",info)
     arg = zero
     logabs = zero
     do i = 1, n
-       arg = arg + atan2(aimag(MT(i,i)), real(MT(i,i),double))
-       logabs = logabs + log(abs(MT(i,i)))
+       arg = arg + atan2(aimag(M(i,i)), real(M(i,i),double))
+       logabs = logabs + log(abs(M(i,i)))
        if(ipiv(i)/=i) arg = arg + pi
     end do
-    deallocate(ph, Bp, MT, ipiv)
     return
-  end subroutine overlap_phase
+  end subroutine det_phase
 
   ! -----------------------------------------------------------
   ! Subroutine init_run
