@@ -70,6 +70,7 @@ module berry
      integer, dimension(2) :: nocc = 0
      real(double), dimension(3) :: shift = 0.0_double
      logical :: have_nocc = .false., have_shift = .false. ! recorded in the data file
+     character(len=8) :: overlap = ''                   ! Process.BerryOverlap used ('' = not recorded)
      integer, allocatable, dimension(:) :: species
      real(double), allocatable, dimension(:) :: zion
      real(double), allocatable, dimension(:,:) :: pos ! (3,natoms) bohr
@@ -86,18 +87,22 @@ module berry
   type(pao_table), allocatable, dimension(:), save :: tables
   logical, save :: tables_built = .false.
 
-  ! Matrix route (Process.BerryOverlap matrix or expand): two-centre matrices
-  ! between the PAOs of atom a (at tau_a) and atom b in image L (at tau_b + L),
-  ! integrated on the grid from the PAO tables; basis index boff(a)+nu.
-  !   Smat(:,:,iL)       = <phi_a|phi_bL>
-  !   Xmat(:,:,iL,gamma) = <phi_a|(r - tau_a)_gamma|phi_bL>
-  !   Emat(:,:,iL,alpha) = <phi_a|exp(-i dk_alpha.(r - R_m))|phi_bL>, R_m = (tau_a + tau_b + L)/2
-  integer, save :: nb = 0
+  ! Matrix routes (Process.BerryOverlap matrix, expand, analytic): two-centre
+  ! matrices between the PAOs of atom a (at tau_a) and atom b in image L (at
+  ! tau_b + L), stored as one block per pair (a, b, L) within range:
+  !   Sblk = <phi_a|phi_bL>, Xblk(:,gamma) = <phi_a|(r - tau_a)_gamma|phi_bL>,
+  !   Eblk(:,alpha) = <phi_a|exp(-i dk_alpha.(r - R_m))|phi_bL>, R_m = (tau_a + tau_b + L)/2.
+  ! Block p starts at pr_off(p)+1, element (nu,mu) at pr_off(p) + nu + (mu-1)*bnp(a);
+  ! pair_id(a,b,iL) gives p (0 if absent) for L = lmin + (i1,i2,i3).
+  integer, save :: nb = 0, n_pair = 0
   integer, dimension(3), save :: lmin, nl
   integer, allocatable, dimension(:), save :: boff, bnp   ! basis offset and PAO count per atom
-  real(double), allocatable, dimension(:,:,:), save :: Smat
-  real(double), allocatable, dimension(:,:,:,:), save :: Xmat
-  complex(double_cplx), allocatable, dimension(:,:,:,:), save :: Emat
+  integer, allocatable, dimension(:), save :: pr_a, pr_b, pr_off
+  integer, allocatable, dimension(:,:), save :: pr_L
+  integer, allocatable, dimension(:,:,:), save :: pair_id
+  real(double), allocatable, dimension(:), save :: Sblk
+  real(double), allocatable, dimension(:,:), save :: Xblk
+  complex(double_cplx), allocatable, dimension(:,:), save :: Eblk
 
   integer, parameter :: berry_format = 1
   real(double), parameter :: kmatch_tol = 1.0e-3_double     ! fractional k tolerance
@@ -148,7 +153,7 @@ contains
     logical, allocatable, dimension(:) :: kconj
     real(double), dimension(3) :: cell, dg
     real(double), allocatable, dimension(:,:) :: fmesh
-    real(double) :: gpv, sum_arg, arg, logabs, min_logabs, x, mem_psi, mem_coef
+    real(double) :: gpv, sum_arg, arg, logabs, min_logabs, x, mem_psi, mem_coef, mem_tab, mem_base
     real(double), dimension(3) :: k_first, k_cur, k_nxt, dkvec
     logical :: use_matrix
     complex(double_cplx), allocatable, dimension(:,:) :: psi_first, psi_cur, psi_nxt
@@ -183,19 +188,24 @@ contains
     nmax = maxval(nocc(1:nspin))
     ! Map the full mesh onto the k-points in the files (time reversal)
     call map_mesh(cell, nfull, fmesh, kfile, kconj)
-    ! Memory: four wavefunction-sized arrays (three here, one in overlap_phase)
-    ! and the coefficients read from the files; the PAO tables are capped by
-    ! Process.BerryTableMB and added in build_pao_tables
-    mem_psi = four*real(nmax,double)*real(ngrid,double)*16.0_double/1.0e6_double
+    ! Memory.  grid: four wavefunction-sized arrays (three here, one in
+    ! overlap_phase).  All routes: the coefficients read from the files.  The
+    ! PAO tables (grid, matrix, expand, or a requested check) are capped by
+    ! Process.BerryTableMB; the pair blocks of the matrix routes are added and
+    ! checked when their size is known (alloc_pair_blocks).
     mem_coef = real(size(evec_coeff),double)*16.0_double/1.0e6_double
+    mem_psi = zero
+    if(berry_overlap=='grid') mem_psi = four*real(nmax,double)*real(ngrid,double)*16.0_double/1.0e6_double
+    mem_tab = zero
+    if(berry_overlap/='analytic' .or. flag_berry_check_matrices) mem_tab = berry_table_mb
+    mem_base = mem_psi + mem_coef + mem_tab
     write(*,fmt='(4x,"Memory estimate: wavefunctions on grid ",f10.1," MB, coefficients ",f10.1, &
-         &" MB, PAO tables up to ",f10.1," MB")') mem_psi, mem_coef, berry_table_mb
-    if(berry_max_mem_mb>zero .and. mem_psi+mem_coef+berry_table_mb>berry_max_mem_mb) call cq_abort( &
-         "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", &
-         mem_psi+mem_coef+berry_table_mb, berry_max_mem_mb)
+         &" MB, PAO tables up to ",f10.1," MB")') mem_psi, mem_coef, mem_tab
+    if(berry_max_mem_mb>zero .and. mem_base>berry_max_mem_mb) call cq_abort( &
+         "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base, berry_max_mem_mb)
     ! PAO values on the grid, reused for every k-point if they fit in memory
     ! (not needed by the analytic route unless its matrices are checked against the grid)
-    if(berry_overlap/='analytic' .or. flag_berry_check_matrices) call build_pao_tables(berry_table_mb)
+    if(mem_tab>zero) call build_pao_tables(berry_table_mb)
     ! Set up the run record
     call init_run(run, cell, berry_mp, nspin)
     run%label = '.'
@@ -203,18 +213,26 @@ contains
     run%shift = berry_mp_shift
     run%have_nocc = .true.
     run%have_shift = .true.
+    run%overlap = berry_overlap
     use_matrix = berry_overlap/='grid'
     if(use_matrix) then
        ! Overlaps from two-centre matrices and coefficients: no wavefunctions on the grid
        if(.not.tables_built .and. berry_overlap/='analytic') call cq_abort("Berry phase: "// &
             "Process.BerryOverlap "//trim(berry_overlap)//" needs the PAO tables; raise Process.BerryTableMB")
        if(berry_overlap=='analytic') then
-          ! Analytic S and X; with the PAO tables, also compare with the grid integrals
-          if(flag_berry_check_matrices .and. tables_built) call compare_pair_matrices(cell, gpv)
-          call build_pair_matrices_analytic(cell)
+          ! Analytic S and X; on request also compared with the grid integrals
+          if(flag_berry_check_matrices) then
+             if(.not.tables_built) call cq_abort("Berry phase: Process.BerryCheckMatrices needs the "// &
+                  "PAO tables; raise Process.BerryTableMB")
+             call compare_pair_matrices(cell, gpv, mem_base)   ! leaves the analytic matrices built
+          else
+             call build_pair_matrices_analytic(cell, mem_base)
+          end if
        else
-          call build_pair_matrices(berry_overlap=='matrix', berry_overlap=='expand', cell, gpv)
+          call build_pair_matrices(berry_overlap=='matrix', berry_overlap=='expand', cell, gpv, mem_base)
        end if
+       if(berry_overlap/='matrix') write(*,fmt='(4x,"Note: with the first-order expansion, |det M| ",&
+            &"lacks the second-order reduction and is closer to 1 than with grid or matrix")')
        allocate(C_first(nb,nmax), C_cur(nb,nmax), C_nxt(nb,nmax))
        allocate(psi_first(1,1), psi_cur(1,1), psi_nxt(1,1))
     else
@@ -826,7 +844,7 @@ contains
   ! to atom a is the unwrapped grid position minus tau_a.  Summing over the
   ! home points of the cell gives the all-space integrals.
   !
-  subroutine build_pair_matrices(want_e, want_x, cell, gpv)
+  subroutine build_pair_matrices(want_e, want_x, cell, gpv, mem_base)
 
     use numbers
     use local, only: nptsx, nptsy, nptsz, grid_x, grid_y, grid_z, berry_mp
@@ -837,13 +855,13 @@ contains
 
     logical, intent(in) :: want_e, want_x
     real(double), dimension(3), intent(in) :: cell
-    real(double), intent(in) :: gpv
+    real(double), intent(in) :: gpv, mem_base
 
-    integer :: a, b, n, m, g, p, q, ngrid, ntot, iL, nltot, nu, mu, ia, ib, alpha, stat
+    integer :: a, b, n, m, g, p, q, ngrid, ntot, iL, nu, mu, alpha, pass, id, k
     integer, dimension(3) :: smin, smax, L, home
     integer, allocatable, dimension(:) :: start, ent_atom, ent_pt, fill
     real(double), dimension(3) :: dg, rg, ra, d, dk
-    real(double) :: w, mbytes
+    real(double) :: w
     complex(double_cplx), dimension(3) :: ph
 
     dg = (/grid_x, grid_y, grid_z/)
@@ -863,23 +881,8 @@ contains
     end do
     lmin = smin - smax
     nl = 2*(smax - smin) + 1
-    nltot = product(nl)
-    mbytes = real(nb,double)**2*real(nltot,double)*8.0_double/1.0e6_double
-    if(want_x) mbytes = mbytes*4.0_double
-    if(want_e) mbytes = mbytes + 6.0_double*real(nb,double)**2*real(nltot,double)*8.0_double/1.0e6_double
-    write(*,fmt='(4x,"Matrix route: ",i6," basis functions, ",i6," lattice vectors, matrices ",f10.1," MB")') &
-         nb, nltot, mbytes
-    allocate(Smat(nb,nb,nltot), STAT=stat)
-    if(stat/=0) call cq_abort("Berry phase: cannot allocate the pair matrices ", nb, nltot)
-    Smat = zero
-    if(want_x) then
-       allocate(Xmat(nb,nb,nltot,3))
-       Xmat = zero
-    end if
-    if(want_e) then
-       allocate(Emat(nb,nb,nltot,3))
-       Emat = cmplx(zero,zero,double_cplx)
-    end if
+    allocate(pair_id(ni_in_cell,ni_in_cell,product(nl)))
+    pair_id = 0
     do alpha = 1, 3
        dk(alpha) = twopi/(real(berry_mp(alpha),double)*cell(alpha))
     end do
@@ -904,43 +907,154 @@ contains
           fill(g) = fill(g) + 1
        end do
     end do
-    do g = 1, ngrid
-       home(1) = mod(g-1, nptsx)
-       home(2) = mod((g-1)/nptsx, nptsy)
-       home(3) = (g-1)/(nptsx*nptsy)
-       rg = dg*real(home,double)
-       do p = start(g), start(g+1)-1
-          a = ent_atom(p)
-          n = ent_pt(p)
-          ra = rg + cell*real(tables(a)%shift(:,n),double) - atom_coord(:,a)
-          do q = start(g), start(g+1)-1
-             b = ent_atom(q)
-             m = ent_pt(q)
-             L = tables(a)%shift(:,n) - tables(b)%shift(:,m)
-             iL = 1 + (L(1)-lmin(1)) + nl(1)*((L(2)-lmin(2)) + nl(2)*(L(3)-lmin(3)))
-             if(want_e) then
-                d = atom_coord(:,b) + cell*real(L,double) - atom_coord(:,a)
-                do alpha = 1, 3
-                   ph(alpha) = cmplx(cos(dk(alpha)*(ra(alpha)-half*d(alpha))), &
-                        -sin(dk(alpha)*(ra(alpha)-half*d(alpha))), double_cplx)
+    ! Pass 1 finds the pairs (a, b, L) that overlap on the grid; pass 2 integrates
+    do pass = 1, 2
+       if(pass==2) call alloc_pair_blocks(want_x, want_x, want_e, mem_base)   ! S only with X (expand, check)
+       do g = 1, ngrid
+          home(1) = mod(g-1, nptsx)
+          home(2) = mod((g-1)/nptsx, nptsy)
+          home(3) = (g-1)/(nptsx*nptsy)
+          rg = dg*real(home,double)
+          do p = start(g), start(g+1)-1
+             a = ent_atom(p)
+             n = ent_pt(p)
+             ra = rg + cell*real(tables(a)%shift(:,n),double) - atom_coord(:,a)
+             do q = start(g), start(g+1)-1
+                b = ent_atom(q)
+                m = ent_pt(q)
+                L = tables(a)%shift(:,n) - tables(b)%shift(:,m)
+                iL = 1 + (L(1)-lmin(1)) + nl(1)*((L(2)-lmin(2)) + nl(2)*(L(3)-lmin(3)))
+                if(pass==1) then
+                   if(pair_id(a,b,iL)==0) then
+                      n_pair = n_pair + 1
+                      pair_id(a,b,iL) = n_pair
+                   end if
+                   cycle
+                end if
+                id = pair_id(a,b,iL)
+                if(want_e) then
+                   d = atom_coord(:,b) + cell*real(L,double) - atom_coord(:,a)
+                   do alpha = 1, 3
+                      ph(alpha) = cmplx(cos(dk(alpha)*(ra(alpha)-half*d(alpha))), &
+                           -sin(dk(alpha)*(ra(alpha)-half*d(alpha))), double_cplx)
+                   end do
+                end if
+                do mu = 1, bnp(b)
+                   do nu = 1, bnp(a)
+                      k = pr_off(id) + nu + (mu-1)*bnp(a)
+                      w = gpv*tables(a)%val(nu,n)*tables(b)%val(mu,m)
+                      if(want_x) Sblk(k) = Sblk(k) + w
+                      if(want_x) Xblk(k,:) = Xblk(k,:) + w*ra
+                      if(want_e) Eblk(k,:) = Eblk(k,:) + w*ph
+                   end do
                 end do
-             end if
-             do mu = 1, tables(b)%npao
-                ib = boff(b) + mu
-                do nu = 1, tables(a)%npao
-                   ia = boff(a) + nu
-                   w = gpv*tables(a)%val(nu,n)*tables(b)%val(mu,m)
-                   Smat(ia,ib,iL) = Smat(ia,ib,iL) + w
-                   if(want_x) Xmat(ia,ib,iL,:) = Xmat(ia,ib,iL,:) + w*ra
-                   if(want_e) Emat(ia,ib,iL,:) = Emat(ia,ib,iL,:) + w*ph
+             end do
+          end do
+       end do
+       if(pass==1) call index_pairs
+    end do
+    deallocate(start, fill, ent_atom, ent_pt)
+    write(*,fmt='(4x,"Matrix route (grid integrals): ",i6," basis functions, ",i7," atom pairs")') nb, n_pair
+    return
+  end subroutine build_pair_matrices
+
+  ! -----------------------------------------------------------
+  ! Subroutine index_pairs
+  ! -----------------------------------------------------------
+  !
+  ! Pair list (atoms, lattice vector, block offset) from pair_id
+  !
+  subroutine index_pairs
+
+    use global_module, only: ni_in_cell
+
+    implicit none
+
+    integer :: a, b, iL, i1, i2, i3, id, off
+
+    allocate(pr_a(n_pair), pr_b(n_pair), pr_L(3,n_pair), pr_off(n_pair))
+    off = 0
+    id = 0
+    iL = 0
+    do i3 = 0, nl(3)-1
+       do i2 = 0, nl(2)-1
+          do i1 = 0, nl(1)-1
+             iL = iL + 1
+             do b = 1, ni_in_cell
+                do a = 1, ni_in_cell
+                   if(pair_id(a,b,iL)==0) cycle
+                   id = id + 1
+                   pair_id(a,b,iL) = id      ! renumbered in storage order
+                   pr_a(id) = a
+                   pr_b(id) = b
+                   pr_L(:,id) = lmin + (/i1,i2,i3/)
+                   pr_off(id) = off
+                   off = off + bnp(a)*bnp(b)
                 end do
              end do
           end do
        end do
     end do
-    deallocate(start, fill, ent_atom, ent_pt)
     return
-  end subroutine build_pair_matrices
+  end subroutine index_pairs
+
+  ! -----------------------------------------------------------
+  ! Subroutine alloc_pair_blocks
+  ! -----------------------------------------------------------
+  !
+  ! Allocates (zeroed) block storage for the indexed pairs, after checking
+  ! the total estimated memory against Process.BerryMaxMemoryMB.
+  !
+  subroutine alloc_pair_blocks(want_s, want_x, want_e, mem_base)
+
+    use numbers
+    use local, only: berry_max_mem_mb
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    logical, intent(in) :: want_s, want_x, want_e
+    real(double), intent(in) :: mem_base
+
+    integer :: nel, stat
+    real(double) :: mb
+
+    nel = pr_off(n_pair) + bnp(pr_a(n_pair))*bnp(pr_b(n_pair))
+    mb = zero
+    if(want_s) mb = mb + 8.0_double*real(nel,double)
+    if(want_x) mb = mb + 24.0_double*real(nel,double)
+    if(want_e) mb = mb + 48.0_double*real(nel,double)
+    mb = mb/1.0e6_double + 16.0_double*real(nb,double)**2/1.0e6_double   ! plus the link matrix
+    write(*,fmt='(4x,"Pair blocks: ",i7," pairs, ",i10," elements, ",f10.1," MB")') n_pair, nel, mb
+    if(berry_max_mem_mb>zero .and. mem_base+mb>berry_max_mem_mb) call cq_abort( &
+         "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base+mb, berry_max_mem_mb)
+    stat = 0
+    if(want_s) allocate(Sblk(nel), STAT=stat)
+    if(stat==0 .and. want_x) allocate(Xblk(nel,3), STAT=stat)
+    if(stat==0 .and. want_e) allocate(Eblk(nel,3), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the pair blocks ", nel)
+    if(want_s) Sblk = zero
+    if(want_x) Xblk = zero
+    if(want_e) Eblk = cmplx(zero,zero,double_cplx)
+    return
+  end subroutine alloc_pair_blocks
+
+  ! -----------------------------------------------------------
+  ! Subroutine free_pair_blocks
+  ! -----------------------------------------------------------
+  subroutine free_pair_blocks
+
+    implicit none
+
+    if(allocated(Sblk)) deallocate(Sblk)
+    if(allocated(Xblk)) deallocate(Xblk)
+    if(allocated(Eblk)) deallocate(Eblk)
+    if(allocated(pr_a)) deallocate(pr_a, pr_b, pr_L, pr_off)
+    if(allocated(pair_id)) deallocate(pair_id)
+    if(allocated(boff)) deallocate(boff, bnp)
+    n_pair = 0
+    return
+  end subroutine free_pair_blocks
 
   ! -----------------------------------------------------------
   ! Subroutine build_pair_matrices_analytic
@@ -957,7 +1071,7 @@ contains
   ! integrated with CONQUEST's real harmonics (re_sph_hrmnc) on an exact
   ! product quadrature; the radial integrals are tabulated against d.
   !
-  subroutine build_pair_matrices_analytic(cell)
+  subroutine build_pair_matrices_analytic(cell, mem_base)
 
     use numbers
     use global_module, only: ni_in_cell, atom_coord, species_glob
@@ -969,11 +1083,12 @@ contains
     implicit none
 
     real(double), dimension(3), intent(in) :: cell
+    real(double), intent(in) :: mem_base
 
     integer, parameter :: nk = 801, nrad = 2001, nth = 16, nph = 32, lang = 7
     real(double), parameter :: kmax = 40.0_double, dd = 0.02_double
     integer :: sp, l, nz, i, j, k, n, nt, ns, nd, ta, tb, LL, MM, p, a, b, alpha, iL, i1, i2, i3
-    integer :: la, ma, lb, mb, nza, nzb, ia, ib, lp, mp, s, lmax_pao, lmo, ncol, npair, nzmax
+    integer :: la, ma, lb, mb, nza, nzb, ia, ib, lp, mp, s, lmax_pao, lmo, ncol, nzmax, id, kel, nua, mub
     integer, allocatable, dimension(:,:,:) :: tS     ! (sp,l,nz) -> S transform index
     integer, allocatable, dimension(:,:,:,:) :: tX   ! (sp,l,nz,s) -> X transform index (s=1: l-1, 2: l+1)
     integer, allocatable, dimension(:) :: t_l
@@ -1158,11 +1273,9 @@ contains
        call dgemm('N','N', nd, ncol, nk, one, jl, nd, wcol, nk, zero, tabI(1,1,LL), nd)
     end do
     deallocate(jl, wcol)
-    ! Matrix elements for every pair of atoms and lattice vector within range
-    allocate(Smat(nb,nb,product(nl)), Xmat(nb,nb,product(nl),3))
-    Smat = zero
-    Xmat = zero
-    npair = 0
+    ! Pairs of atoms and lattice vectors within range
+    allocate(pair_id(ni_in_cell,ni_in_cell,product(nl)))
+    pair_id = 0
     iL = 0
     do i3 = 0, nl(3)-1
        do i2 = 0, nl(2)-1
@@ -1172,44 +1285,57 @@ contains
              do b = 1, ni_in_cell
                 do a = 1, ni_in_cell
                    d = atom_coord(:,b) + cell*real(Lv,double) - atom_coord(:,a)
-                   dist = sqrt(sum(d*d))
-                   if(dist >= rmax_sp(species_glob(a)) + rmax_sp(species_glob(b))) cycle
-                   npair = npair + 1
-                   call convert_basis(d(1),d(2),d(3),dist,theta,phi)
-                   do LL = 0, lang
-                      do MM = -LL, LL
-                         ylmd(LL*LL+LL+MM) = re_sph_hrmnc(LL,MM,theta,phi)
-                      end do
-                   end do
-                   ia = boff(a)
-                   do la = 0, pao(species_glob(a))%greatest_angmom
-                      do nza = 1, pao(species_glob(a))%angmom(la)%n_zeta_in_angmom
-                         do ma = -la, la
-                            ia = ia + 1
-                            ib = boff(b)
-                            do lb = 0, pao(species_glob(b))%greatest_angmom
-                               do nzb = 1, pao(species_glob(b))%angmom(lb)%n_zeta_in_angmom
-                                  tb = tS(species_glob(b),lb,nzb)
-                                  do mb = -lb, lb
-                                     ib = ib + 1
-                                     ! Overlap
-                                     Smat(ia,ib,iL) = two_centre(tS(species_glob(a),la,nza), la, &
-                                          la*la+la+ma+1, tb, lb, lb*lb+lb+mb+1)
-                                     ! Position: sum over the components L'M' of (r-tau_a) Y_la,ma
-                                     do s = 1, 2
-                                        ta = tX(species_glob(a),la,nza,s)
-                                        if(ta==0) cycle
-                                        lp = la + 2*s - 3
-                                        do mp = -lp, lp
-                                           do alpha = 1, 3
-                                              fac = cx(la*la+la+ma+1, lp*lp+lp+mp+1, alpha)
-                                              if(fac==zero) cycle
-                                              Xmat(ia,ib,iL,alpha) = Xmat(ia,ib,iL,alpha) + fac* &
-                                                   two_centre(ta, lp, lp*lp+lp+mp+1, tb, lb, lb*lb+lb+mb+1)
-                                           end do
-                                        end do
-                                     end do
-                                  end do
+                   if(sqrt(sum(d*d)) >= rmax_sp(species_glob(a)) + rmax_sp(species_glob(b))) cycle
+                   n_pair = n_pair + 1
+                   pair_id(a,b,iL) = n_pair
+                end do
+             end do
+          end do
+       end do
+    end do
+    call index_pairs
+    call alloc_pair_blocks(.true., .true., .false., mem_base)
+    ! Matrix elements of every pair
+    do id = 1, n_pair
+       a = pr_a(id)
+       b = pr_b(id)
+       d = atom_coord(:,b) + cell*real(pr_L(:,id),double) - atom_coord(:,a)
+       dist = sqrt(sum(d*d))
+       call convert_basis(d(1),d(2),d(3),dist,theta,phi)
+       do LL = 0, lang
+          do MM = -LL, LL
+             ylmd(LL*LL+LL+MM) = re_sph_hrmnc(LL,MM,theta,phi)
+          end do
+       end do
+       nua = 0
+       do la = 0, pao(species_glob(a))%greatest_angmom
+          do nza = 1, pao(species_glob(a))%angmom(la)%n_zeta_in_angmom
+             do ma = -la, la
+                nua = nua + 1
+                mub = 0
+                do lb = 0, pao(species_glob(b))%greatest_angmom
+                   do nzb = 1, pao(species_glob(b))%angmom(lb)%n_zeta_in_angmom
+                      tb = tS(species_glob(b),lb,nzb)
+                      do mb = -lb, lb
+                         mub = mub + 1
+                         ! Orbitals whose supports do not overlap: exactly zero
+                         if(dist >= pao(species_glob(a))%angmom(la)%zeta(nza)%cutoff + &
+                              pao(species_glob(b))%angmom(lb)%zeta(nzb)%cutoff) cycle
+                         kel = pr_off(id) + nua + (mub-1)*bnp(a)
+                         ! Overlap
+                         Sblk(kel) = two_centre(tS(species_glob(a),la,nza), la, la*la+la+ma+1, &
+                              tb, lb, lb*lb+lb+mb+1)
+                         ! Position: sum over the components L'M' of (r-tau_a) Y_la,ma
+                         do s = 1, 2
+                            ta = tX(species_glob(a),la,nza,s)
+                            if(ta==0) cycle
+                            lp = la + 2*s - 3
+                            do mp = -lp, lp
+                               do alpha = 1, 3
+                                  fac = cx(la*la+la+ma+1, lp*lp+lp+mp+1, alpha)
+                                  if(fac==zero) cycle
+                                  Xblk(kel,alpha) = Xblk(kel,alpha) + fac* &
+                                       two_centre(ta, lp, lp*lp+lp+mp+1, tb, lb, lb*lb+lb+mb+1)
                                end do
                             end do
                          end do
@@ -1221,7 +1347,7 @@ contains
        end do
     end do
     write(*,fmt='(4x,"Analytic two-centre matrices: ",i6," basis functions, ",i7," atom pairs in range")') &
-         nb, npair
+         nb, n_pair
     deallocate(tS, tX, t_l, ft, kk, wk, rr, wr, Ar, xq, wq, ylm, gnt, cx, rmax_sp, tabI)
     return
 
@@ -1325,13 +1451,15 @@ contains
     end if
   end function sph_bessel
 
-  ! Simpson weights for n (odd) equally spaced points (trapezoid end if n even)
+  ! Simpson weights for n (odd, >= 3) equally spaced points
   subroutine simpson_weights(n, h, w)
     use numbers
+    use GenComms, only: cq_abort
     integer, intent(in) :: n
     real(double), intent(in) :: h
     real(double), dimension(n), intent(out) :: w
     integer :: i
+    if(n<3 .or. mod(n,2)==0) call cq_abort("simpson_weights: need an odd number of points >= 3 ", n)
     w = zero
     do i = 1, n
        if(i==1 .or. i==n) then
@@ -1381,53 +1509,92 @@ contains
   ! differences (validation of the analytic two-centre integrals).  Leaves
   ! the module arrays unallocated.
   !
-  subroutine compare_pair_matrices(cell, gpv)
+  subroutine compare_pair_matrices(cell, gpv, mem_base)
 
     use numbers
+    use global_module, only: ni_in_cell
 
     implicit none
 
     real(double), dimension(3), intent(in) :: cell
-    real(double), intent(in) :: gpv
+    real(double), intent(in) :: gpv, mem_base
 
-    integer :: i1, i2, i3, iL, jL, g
-    integer, dimension(3) :: L, lmin_g, nl_g
-    real(double) :: ds, dx, smax_v
-    real(double), allocatable, dimension(:,:,:) :: Sg
-    real(double), allocatable, dimension(:,:,:,:) :: Xg
+    integer :: id, jd, a, b, iL, k, nel, g
+    integer, dimension(3) :: lmin_g, nl_g, L, worst_s, worst_x
+    integer, allocatable, dimension(:) :: ga, gb, goff
+    integer, allocatable, dimension(:,:) :: gL
+    integer, allocatable, dimension(:,:,:) :: gid
+    logical, allocatable, dimension(:) :: seen
+    real(double) :: ds, dx, v
+    real(double), allocatable, dimension(:) :: Sg
+    real(double), allocatable, dimension(:,:) :: Xg
 
-    call build_pair_matrices(.false., .true., cell, gpv)
-    allocate(Sg(nb,nb,size(Smat,3)), Xg(nb,nb,size(Smat,3),3))
-    Sg = Smat
-    Xg = Xmat
+    ! Grid integrals, kept aside
+    call build_pair_matrices(.false., .true., cell, gpv, mem_base)
+    nel = size(Sblk)
+    allocate(Sg(nel), Xg(nel,3), ga(n_pair), gb(n_pair), gL(3,n_pair), goff(n_pair), seen(n_pair), &
+         gid(ni_in_cell,ni_in_cell,size(pair_id,3)))
+    Sg = Sblk
+    Xg = Xblk
+    ga = pr_a
+    gb = pr_b
+    gL = pr_L
+    goff = pr_off
+    gid = pair_id
     lmin_g = lmin
     nl_g = nl
-    deallocate(Smat, Xmat, boff, bnp)
-    call build_pair_matrices_analytic(cell)
+    call free_pair_blocks
+    ! Analytic integrals (kept for the calculation)
+    call build_pair_matrices_analytic(cell, mem_base)
+    ! Largest differences over the union of the two pair sets (a missing pair counts as zero)
     ds = zero
     dx = zero
-    smax_v = zero
-    iL = 0
-    do i3 = 0, nl(3)-1
-       do i2 = 0, nl(2)-1
-          do i1 = 0, nl(1)-1
-             iL = iL + 1
-             L = lmin + (/i1,i2,i3/)
-             if(any(L<lmin_g) .or. any(L>lmin_g+nl_g-1)) then
-                smax_v = max(smax_v, maxval(abs(Smat(:,:,iL))))
-                cycle
+    worst_s = 0
+    worst_x = 0
+    seen = .false.
+    do id = 1, n_pair
+       a = pr_a(id)
+       b = pr_b(id)
+       L = pr_L(:,id)
+       jd = 0
+       if(all(L>=lmin_g) .and. all(L<=lmin_g+nl_g-1)) then
+          iL = 1 + (L(1)-lmin_g(1)) + nl_g(1)*((L(2)-lmin_g(2)) + nl_g(2)*(L(3)-lmin_g(3)))
+          jd = gid(a,b,iL)
+       end if
+       do k = 1, bnp(a)*bnp(b)
+          v = Sblk(pr_off(id)+k)
+          if(jd>0) v = v - Sg(goff(jd)+k)
+          if(abs(v)>ds) then
+             ds = abs(v)
+             worst_s = (/a, b, id/)
+          end if
+          do g = 1, 3
+             v = Xblk(pr_off(id)+k,g)
+             if(jd>0) v = v - Xg(goff(jd)+k,g)
+             if(abs(v)>dx) then
+                dx = abs(v)
+                worst_x = (/a, b, id/)
              end if
-             jL = 1 + (L(1)-lmin_g(1)) + nl_g(1)*((L(2)-lmin_g(2)) + nl_g(2)*(L(3)-lmin_g(3)))
-             ds = max(ds, maxval(abs(Smat(:,:,iL)-Sg(:,:,jL))))
-             do g = 1, 3
-                dx = max(dx, maxval(abs(Xmat(:,:,iL,g)-Xg(:,:,jL,g))))
-             end do
           end do
        end do
+       if(jd>0) seen(jd) = .true.
     end do
-    write(*,fmt='(4x,"Analytic vs grid two-centre matrices: max|dS| ",es10.3,"  max|dX| ",es10.3, &
-         &" bohr  (max S outside the grid range ",es10.3,")")') ds, dx, smax_v
-    deallocate(Sg, Xg, Smat, Xmat, boff, bnp)
+    do jd = 1, size(ga)
+       if(seen(jd)) cycle
+       do k = 1, bnp(ga(jd))*bnp(gb(jd))
+          if(abs(Sg(goff(jd)+k))>ds) then
+             ds = abs(Sg(goff(jd)+k))
+             worst_s = (/ga(jd), gb(jd), -jd/)
+          end if
+          if(maxval(abs(Xg(goff(jd)+k,:)))>dx) then
+             dx = maxval(abs(Xg(goff(jd)+k,:)))
+             worst_x = (/ga(jd), gb(jd), -jd/)
+          end if
+       end do
+    end do
+    write(*,fmt='(4x,"Analytic vs grid two-centre matrices (union of pairs): max|dS| ",es10.3, &
+         &" (atoms ",2i5,")  max|dX| ",es10.3," bohr (atoms ",2i5,")")') ds, worst_s(1:2), dx, worst_x(1:2)
+    deallocate(Sg, Xg, ga, gb, gL, goff, seen, gid)
     return
   end subroutine compare_pair_matrices
 
@@ -1495,8 +1662,7 @@ contains
     logical, intent(in) :: expand
     real(double), intent(out) :: arg, logabs
 
-    integer :: a, b, iL, l1, l2, l3, i1, i2, j1, j2
-    integer, dimension(3) :: L
+    integer :: a, b, id, i1, i2, j1, j2, o, na, nbb, mu
     real(double), dimension(3) :: cell, kb, d
     real(double) :: t
     complex(double_cplx) :: ph
@@ -1506,31 +1672,26 @@ contains
     kb = k2 - half*dk
     allocate(Ak(nb,nb), Wk(nb,n), Mk(n,n))
     Ak = cmplx(zero,zero,double_cplx)
-    iL = 0
-    do l3 = 0, nl(3)-1
-       do l2 = 0, nl(2)-1
-          do l1 = 0, nl(1)-1
-             iL = iL + 1
-             L = lmin + (/l1,l2,l3/)
-             t = dot_product(kb, cell*real(L,double))
-             ph = cmplx(cos(t),sin(t),double_cplx)
-             if(.not.expand) then
-                Ak = Ak + ph*Emat(:,:,iL,alpha)
-             else
-                do b = 1, ni_in_cell
-                   j1 = boff(b) + 1
-                   j2 = boff(b) + bnp(b)
-                   do a = 1, ni_in_cell
-                      i1 = boff(a) + 1
-                      i2 = boff(a) + bnp(a)
-                      d = atom_coord(:,b) + cell*real(L,double) - atom_coord(:,a)
-                      Ak(i1:i2,j1:j2) = Ak(i1:i2,j1:j2) + ph*cmplx(Smat(i1:i2,j1:j2,iL), &
-                           -dk(alpha)*(Xmat(i1:i2,j1:j2,iL,alpha) - half*d(alpha)*Smat(i1:i2,j1:j2,iL)), &
-                           double_cplx)
-                   end do
-                end do
-             end if
-          end do
+    ! Sum over the stored pair blocks (a, b, L)
+    do id = 1, n_pair
+       a = pr_a(id)
+       b = pr_b(id)
+       na = bnp(a)
+       nbb = bnp(b)
+       i1 = boff(a) + 1
+       i2 = boff(a) + na
+       t = dot_product(kb, cell*real(pr_L(:,id),double))
+       ph = cmplx(cos(t),sin(t),double_cplx)
+       if(expand) d = atom_coord(:,b) + cell*real(pr_L(:,id),double) - atom_coord(:,a)
+       do mu = 1, nbb
+          j1 = boff(b) + mu
+          o = pr_off(id) + (mu-1)*na
+          if(.not.expand) then
+             Ak(i1:i2,j1) = Ak(i1:i2,j1) + ph*Eblk(o+1:o+na,alpha)
+          else
+             Ak(i1:i2,j1) = Ak(i1:i2,j1) + ph*cmplx(Sblk(o+1:o+na), &
+                  -dk(alpha)*(Xblk(o+1:o+na,alpha) - half*d(alpha)*Sblk(o+1:o+na)), double_cplx)
+          end if
        end do
     end do
     ! Atom phases
@@ -1766,6 +1927,7 @@ contains
     write(lun,'("SpinFactor ",f6.2)') run%spin_factor
     write(lun,'("Mesh ",3i6)') run%mesh
     write(lun,'("Shift ",3es25.16)') run%shift
+    if(len_trim(run%overlap)>0) write(lun,'("Overlap ",a)') trim(run%overlap)
     write(lun,'("NOcc ",2i8)') run%nocc(1:run%nspin)
     write(lun,'("NAtoms ",i8)') run%natoms
     write(lun,'(a)') 'Atoms'
@@ -1884,6 +2046,10 @@ contains
           read(line,*,iostat=ios) key, run%nocc(1:run%nspin)
           if(ios/=0 .or. any(run%nocc(1:run%nspin)<1)) call bad("NOcc must hold one positive integer per spin")
           have_nocc = .true.
+       case('Overlap')
+          if(len_trim(run%overlap)>0) call bad("duplicate Overlap")
+          read(line,*,iostat=ios) key, run%overlap
+          if(ios/=0 .or. len_trim(run%overlap)==0) call bad("unreadable Overlap")
        case('NAtoms')
           if(run%natoms/=0) call bad("duplicate NAtoms")
           read(line,*,iostat=ios) key, run%natoms
@@ -2013,6 +2179,9 @@ contains
          "Berry phase: different spin treatment in "//trim(a%label)//" and "//trim(b%label))
     if(any(a%mesh/=b%mesh)) call cq_abort("Berry phase: different k-point meshes in "// &
          trim(a%label)//" and "//trim(b%label))
+    if(len_trim(a%overlap)>0 .and. len_trim(b%overlap)>0 .and. a%overlap/=b%overlap) call cq_abort( &
+         "Berry phase: different Process.BerryOverlap ("//trim(a%overlap)//", "//trim(b%overlap)// &
+         ") in "//trim(a%label)//" and "//trim(b%label))
     if(a%have_shift .and. b%have_shift) then
        if(any(abs(a%shift-b%shift)>1.0e-8_double)) call cq_abort("Berry phase: different k-point mesh "// &
             "shifts in "//trim(a%label)//" and "//trim(b%label))
