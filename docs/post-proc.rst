@@ -655,16 +655,22 @@ versions without ``NOcc``).  The header of ``BEC_extended.xyz`` states
 difference and ``mixed`` otherwise (the method per column is in
 ``BEC_tensors.json``).
 
-The results depend on the k-point sampling of the Berry phase, which
-converges more slowly than the SCF: for the Ti charge in cubic
-BaTiO\ :sub:`3` (LDA) the SCF is converged at a 4x4x4 mesh, but Z* rises
-from 7.512 with a 4x4x4 Berry-phase mesh to 7.570 with 24x24x24.  More
-points along the strings and more strings move Z* in opposite
-directions, so a cubic series can look converged when it is not; vary
-both separately.  Dense meshes need no new SCF: run the SCF with
-``IO.DumpChargeDensity T``, then CONQUEST again with ``General.LoadRho
-T``, ``minE.SelfConsistent F`` and the dense ``Diag.MPMesh`` (same number
-of MPI processes), and PostProcessCQ on that run.
+The results depend on the k-point sampling, and the SCF density and the
+Berry phase converge differently.  In a test for the Ti charge in cubic
+BaTiO\ :sub:`3` (LDA) the SCF density needed an 8x8x8 mesh, while Z* still
+changed by 0.009 e between 16x16x16 and 24x24x24 Berry-phase meshes (7.518,
+7.562, 7.570 for 8, 16, 24).  More points along the strings and more
+strings move Z* in opposite directions, so a cubic series can look
+converged when it is not; vary both separately.  Dense Berry-phase meshes
+need no new SCF: run the SCF with ``IO.DumpChargeDensity T``, then
+CONQUEST again with ``General.LoadRho T`` and ``minE.SelfConsistent F``
+*replacing* any existing ``minE.SelfConsistent`` line (CONQUEST uses the
+first occurrence of a keyword), the dense ``Diag.MPMesh``, and the same
+real-space grid and number of MPI processes; check in ``input.log`` that
+``minE.SelfConsistent`` is ``F`` and in ``Conquest_out`` that no SCF
+iteration was done.  Then run PostProcessCQ on that run.  The density
+file holds about six significant digits, so eigenvalues on the SCF mesh
+agree with the SCF to about 1e-6 Ha.
 
 ::
 
