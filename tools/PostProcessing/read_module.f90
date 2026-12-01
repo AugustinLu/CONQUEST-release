@@ -471,7 +471,8 @@ contains
     use datatypes
     use numbers
     use local, only: berry_mp, berry_mp_shift, berry_direction, berry_nocc_in, berry_net_charge, &
-         berry_file, berry_n_runs, berry_runs, bec_disp_tol, flag_bec_asr, i_job, berry_table_mb, berry_max_mem_mb, berry_overlap
+         berry_file, berry_n_runs, berry_runs, bec_disp_tol, flag_bec_asr, i_job, berry_table_mb, berry_max_mem_mb, berry_overlap, &
+         flag_berry_check_matrices
     use input_module
     use dimens, only: r_super_x, r_super_y, r_super_z
     use io_module, only: cell_nonortho
@@ -527,14 +528,17 @@ contains
        berry_table_mb = fdf_double('Process.BerryTableMB',4000.0_double)
        berry_max_mem_mb = fdf_double('Process.BerryMaxMemoryMB',0.0_double)
        berry_overlap = fdf_string(8,'Process.BerryOverlap','grid')
+       flag_berry_check_matrices = fdf_boolean('Process.BerryCheckMatrices',.false.)
        if(leqi(berry_overlap,'grid')) then
           berry_overlap = 'grid'
        else if(leqi(berry_overlap,'matrix')) then
           berry_overlap = 'matrix'
        else if(leqi(berry_overlap,'expand')) then
           berry_overlap = 'expand'
+       else if(leqi(berry_overlap,'analytic')) then
+          berry_overlap = 'analytic'
        else
-          call cq_abort("Process.BerryOverlap must be grid, matrix or expand: "//trim(berry_overlap))
+          call cq_abort("Process.BerryOverlap must be grid, matrix, expand or analytic: "//trim(berry_overlap))
        end if
     else
        ! Directories holding the data files, one per line (first = reference)

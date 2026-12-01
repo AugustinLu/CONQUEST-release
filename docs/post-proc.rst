@@ -568,7 +568,8 @@ for the jobs below.
    Process.BerryFile string (default: BerryPolarisation.dat)
    Process.BerryTableMB real (default: 4000; memory for storing PAOs on the grid)
    Process.BerryMaxMemoryMB real (default: 0, no check; stop if the estimated memory is larger)
-   Process.BerryOverlap string (default: grid; or matrix, expand)
+   Process.BerryOverlap string (default: grid; or matrix, expand, analytic)
+   Process.BerryCheckMatrices boolean (default: F; analytic: compare S and X with grid integrals)
 
 ``Process.BerryOverlap`` chooses how the overlaps between neighbouring
 k-points are calculated.  ``grid`` builds the occupied wavefunctions on
@@ -583,7 +584,10 @@ same phases as ``grid``; ``expand`` uses its first-order expansion with
 the overlap and position matrices, Eq. (85) of Soler et al., J. Phys.:
 Condens. Matter 14, 2745 (2002), whose error decreases as the strings
 are sampled more finely.  Both need the PAO tables to fit in
-``Process.BerryTableMB``.  These options are experimental.
+``Process.BerryTableMB``.  ``analytic`` is ``expand`` with the overlap
+and position matrices calculated as two-centre integrals (Fourier-Bessel
+transforms of the PAOs and real-harmonic coupling coefficients), without
+the grid and without the PAO tables.  These options are experimental.
 
 The memory estimate is printed before the calculation: the PAO tables
 (at most ``Process.BerryTableMB``), four arrays of the occupied
