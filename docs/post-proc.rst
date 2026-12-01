@@ -587,7 +587,15 @@ are sampled more finely.  Both need the PAO tables to fit in
 ``Process.BerryTableMB``.  ``analytic`` is ``expand`` with the overlap
 and position matrices calculated as two-centre integrals (Fourier-Bessel
 transforms of the PAOs and real-harmonic coupling coefficients), without
-the grid and without the PAO tables.  These options are experimental.
+the grid and without the PAO tables.  The matrices are stored as one block
+per pair of atoms and lattice image in range; their size is printed and
+included in the ``Process.BerryMaxMemoryMB`` check.  The route is recorded
+in ``BerryPolarisation.dat``, and ``dpo`` and ``bec`` refuse to combine
+different routes.  The error of the expansion falls as the inverse square
+of the points per string (in a BaTiO\ :sub:`3` test 0.009 e at 8, 0.002 e
+at 16 points); with it, ``|det M|`` is closer to 1 than with ``grid`` and
+is not a measure of mesh quality.  These options are experimental: tested
+on one system, orthorhombic cells, without spin.
 
 The memory estimate is printed before the calculation: the PAO tables
 (at most ``Process.BerryTableMB``), four arrays of the occupied
