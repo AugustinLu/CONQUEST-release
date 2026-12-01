@@ -91,6 +91,27 @@ def first_token(value):
     return v.split()[0] if v else ""
 
 
+def fdf_string_value(value):
+    """String value as CONQUEST's fdf_string returns it: the rest of the line
+    (a file name may contain spaces), without the delimiters if the whole value
+    is one quoted string."""
+    if value is None:
+        return None
+    v = value.strip()
+    if len(v) >= 2 and v[0] in "'\"`" and v[-1] == v[0] and v[0] not in v[1:-1]:
+        return v[1:-1]
+    if any(q in v for q in "'\"`"):
+        sys.exit(f"Unsupported quoting in value {value!r}")
+    return v
+
+
+def fdf_quote(value):
+    """Value written so that fdf_string reads it back unchanged."""
+    if any(c in value for c in "'\"`!#;<"):
+        sys.exit(f"File name {value!r} contains a quote or one of ! # ; < (not usable in Conquest_input)")
+    return f'"{value}"' if re.search(r"\s", value) else value
+
+
 def is_true(value):
     tok = first_token(value)
     return tok is not None and tok.lower() in ("t", "true", ".true.", "y", "yes")
@@ -100,11 +121,13 @@ def read_coords(path):
     """Lattice vectors (rows a_1, a_2, a_3) and atoms of a CONQUEST coordinate file; exits on any
     malformed, truncated or non-finite entry."""
     with open(path) as fh:
-        lines = [l for l in fh if l.strip()]
+        # Fortran list-directed input: commas separate values like blanks
+        lines = [l.replace(",", " ") for l in fh if l.strip()]
 
     def numbers(line, n, what):
         try:
-            vals = [float(v) for v in line.split()[:n]]
+            # Fortran exponent letters D/d (1.0D+01) as E
+            vals = [float(re.sub(r"[dD]", "e", v)) for v in line.split()[:n]]
         except ValueError:
             sys.exit(f"{path}: cannot read {what}: {line.strip()!r}")
         if len(vals) < n or not all(math.isfinite(v) for v in vals):
@@ -242,8 +265,8 @@ def main():
     coord_path = get(keys, "IO.Coordinates")
     if coord_path is None:
         sys.exit("IO.Coordinates not found in " + inp)
-    coord_path = first_token(coord_path)
-    proc_coords = first_token(get(keys, "Process.Coordinates"))
+    coord_path = fdf_string_value(coord_path)
+    proc_coords = fdf_string_value(get(keys, "Process.Coordinates"))
     if proc_coords is not None and proc_coords != coord_path:
         print(f"Note: Process.Coordinates {proc_coords} in REF is removed; PostProcessCQ "
               "will read the displaced IO.Coordinates file")
@@ -289,7 +312,7 @@ def main():
         if not os.path.isfile(os.path.join(args.ref, f)):
             sys.exit(f"--copy: {os.path.join(args.ref, f)} not found")
     text = open(inp).read()
-    common = {"IO.Coordinates": coord_name, "Process.Coordinates": None}
+    common = {"IO.Coordinates": fdf_quote(coord_name), "Process.Coordinates": None}
     run_text = set_keys(text, dict(common, **{"Process.Job": "pol", "Process.BerryDirection": "0"}))
 
     os.makedirs(args.out, exist_ok=False)

@@ -412,16 +412,21 @@ wavefunction coefficients written by CONQUEST.  The polarisation is
 defined only modulo the quanta :math:`e\mathbf{a}_\alpha/\Omega`, and
 only *differences* between structures with the same cell are physical.
 
-**Limitations:** insulators; PAO basis sets (not blips); collinear spin
-with at least one occupied band in each spin channel (a fully polarised
-insulator with an empty channel is not supported); not multi-site support
-functions (the job stops when ``Atom.NumberOfSupports`` differs from the
-number of PAOs).  **Not yet tested:** spin-polarised calculations and
+**Limitations:** insulators; primitive PAO basis sets: the job stops for
+``Basis.BasisSet blips`` (the coefficients written are not in the PAO
+basis) and for multi-site support functions, ``Basis.MultisiteSF T``
+(CONQUEST writes their coefficients in the PAO basis, but this path has
+not been tested); collinear spin with at least one occupied band in each
+spin channel (a fully polarised insulator with an empty channel is not
+supported).  **Not yet tested:** spin-polarised calculations and
 meshes that are not Gamma-centred; all validation so far used primitive
 PAOs, no spin and ``Diag.GammaCentred T``.  The method needs a gapped,
 fully occupied manifold: ``PostProcessCQ`` checks only that the same
 number of bands lies below the Fermi level at every k-point and that the
-electron count matches, and warns for a small gap.  It does not check
+electron count matches, and warns for a small gap.  When
+``Process.BerryNumOccupied`` is set, that number is used even if the
+count below the Fermi level changes with k (a warning is given); the
+electron-count check still applies.  It does not check
 that the SCF occupations were integer, so use a gap that is large
 compared with the smearing.  ``PostProcessCQ`` runs these jobs serially
 and stops if started on more than one MPI process: start one process per
@@ -485,24 +490,29 @@ which the jobs below check against their own ``Conquest_input``.
 ::
 
    Process.BerryDirection int (default: 0, all three; 1, 2 or 3 for strings along b_1, b_2 or b_3)
-   Process.BerryNumOccupied int (default: 0, count bands below Ef)
+   Process.BerryNumOccupied int (default: 0, count bands below Ef; when set, used as given)
    Process.BerryNumOccupiedDown int (default: Process.BerryNumOccupied)
    Process.BerryFile string (default: BerryPolarisation.dat)
-   Process.BerryTableMB real (default: 4000; memory for storing PAOs on the grid)
+   Process.BerryTableMB real (default: 4000; largest memory for storing PAOs on the grid)
    Process.BerryMaxMemoryMB real (default: 0, no check; stop if the estimated memory is larger)
 
-The memory estimate is printed before the calculation: the PAO tables
-(at most ``Process.BerryTableMB``), four arrays of the occupied
-wavefunctions on the grid (16 bytes per band and grid point each) and
-the coefficients read.  The wavefunction arrays grow as the number of
-bands times the number of grid points, so large cells need a lot of
-memory.  A data file left by an earlier run is deleted at the start; if
+The memory estimate is printed before the calculation: four arrays of
+the occupied wavefunctions on the grid (16 bytes per band and grid point
+each) and the coefficients read; the job stops if they exceed
+``Process.BerryMaxMemoryMB``.  The PAO tables are then built, at their
+actual size, if they fit within ``Process.BerryTableMB`` and what
+``Process.BerryMaxMemoryMB`` leaves; otherwise the PAOs are evaluated
+again for every k-point, which is slower.  The wavefunction arrays grow
+as the number of bands times the number of grid points, so large cells
+need a lot of memory.  A data file left by an earlier run is deleted at the start; if
 ``Process.BerryFile`` names an existing file that is not a Berry-phase
 data file, the job stops instead.  The wavefunction files must belong to
 the run: the eigenvalue stored with each band must match
 ``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
-and k-point; otherwise the job stops.  Fatal input errors give a non-zero
-exit status.  Data files of the release branch's matrix routes (format 3,
+and k-point; otherwise the job stops.  A missing ``eigenvalues.dat``,
+wavefunction file or block file, an energy window (``IO.min_wf_E``,
+``IO.max_wf_E``) that contains no band and a negative ``IO.maxnoWF``
+also stop the job.  Fatal input errors give a non-zero exit status.  Data files of the release branch's matrix routes (format 3,
 ``Overlap`` record) are refused on this branch.
 
 Polarisation change and mode effective charge
@@ -611,8 +621,11 @@ final step.  The displaced coordinates are written to the base name of
 any ``Process.Coordinates`` is removed, so that CONQUEST and
 ``PostProcessCQ`` read the same structure.  Keywords are replaced under
 any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored).
-By default the ``*.ion`` files of the reference are copied; ``--copy``
-lists other files and may not name a generated file:
+A coordinate file name containing spaces is read as CONQUEST reads it
+(the rest of the line) and written in quotes; Fortran exponents
+(``1.0D+01``) are accepted in the coordinate file.  By default the
+``*.ion`` files of the reference are copied; ``--copy`` lists other files
+and may not name a generated file:
 
 ::
 

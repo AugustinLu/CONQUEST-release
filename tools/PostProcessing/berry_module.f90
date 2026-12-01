@@ -149,7 +149,7 @@ contains
     logical, allocatable, dimension(:) :: kconj
     real(double), dimension(3) :: cell, dg
     real(double), allocatable, dimension(:,:) :: fmesh
-    real(double) :: gpv, sum_arg, arg, logabs, min_logabs, x, mem_psi, mem_coef
+    real(double) :: gpv, sum_arg, arg, logabs, min_logabs, x, mem_psi, mem_coef, mem_base, mem_tab
     complex(double_cplx), allocatable, dimension(:,:) :: psi_first, psi_cur, psi_nxt
     character(len=*), parameter :: sub_name = "process_berry"
 
@@ -185,17 +185,20 @@ contains
     ! Map the full mesh onto the k-points in the files (time reversal)
     call map_mesh(nfull, fmesh, kfile, kconj)
     ! Memory: four wavefunction-sized arrays (three here, one in overlap_phase)
-    ! and the coefficients read from the files; the PAO tables are capped by
-    ! Process.BerryTableMB and added in build_pao_tables
+    ! and the coefficients read from the files.  The PAO tables are built only
+    ! if their actual size fits in what remains (build_pao_tables)
     mem_psi = four*real(nmax,double)*real(ngrid,double)*16.0_double/1.0e6_double
     mem_coef = real(size(evec_coeff),double)*16.0_double/1.0e6_double
+    mem_base = mem_psi + mem_coef
     write(*,fmt='(4x,"Memory estimate: wavefunctions on grid ",f10.1," MB, coefficients ",f10.1, &
-         &" MB, PAO tables up to ",f10.1," MB")') mem_psi, mem_coef, berry_table_mb
-    if(berry_max_mem_mb>zero .and. mem_psi+mem_coef+berry_table_mb>berry_max_mem_mb) call cq_abort( &
-         "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", &
-         mem_psi+mem_coef+berry_table_mb, berry_max_mem_mb)
-    ! PAO values on the grid, reused for every k-point if they fit in memory
-    call build_pao_tables(berry_table_mb)
+         &" MB")') mem_psi, mem_coef
+    if(berry_max_mem_mb>zero .and. mem_base>berry_max_mem_mb) call cq_abort( &
+         "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base, berry_max_mem_mb)
+    ! PAO values on the grid, reused for every k-point if they fit within
+    ! Process.BerryTableMB and what Process.BerryMaxMemoryMB leaves
+    mem_tab = berry_table_mb
+    if(berry_max_mem_mb>zero) mem_tab = min(mem_tab, berry_max_mem_mb - mem_base)
+    call build_pao_tables(mem_tab)
     ! Set up the run record
     call init_run(run, lat_vec, berry_mp, nspin)
     run%label = '.'
@@ -308,7 +311,7 @@ contains
 
     integer, dimension(2), intent(out) :: nocc
 
-    integer :: i_spin, i_kp, i_band, n
+    integer :: i_spin, i_kp, i_band, n, n_lo, n_hi, n_first, kp_change, n_change
     real(double) :: n_elec, homo, lumo
     character(len=*), parameter :: sub_name = "find_occupied_bands"
 
@@ -322,23 +325,38 @@ contains
          berry_net_charge)
     do i_spin = 1, nspin
        ! Count bands below the Fermi level at each k-point
+       n_lo = huge(1)
+       n_hi = -1
+       kp_change = 0
+       n_change = 0
        do i_kp = 1, nkp
           n = count(eigenvalues(1:n_bands_total,i_kp,i_spin) < efermi(i_spin))
-          if(i_kp==1) then
-             nocc(i_spin) = n
-          else if(n/=nocc(i_spin)) then
-             call cq_abort("Berry phase: number of bands below Ef changes with k (metal?) at k-point ", &
-                  i_kp, n)
+          if(i_kp==1) n_first = n
+          if(n/=n_first .and. kp_change==0) then
+             kp_change = i_kp
+             n_change = n
           end if
+          n_lo = min(n_lo, n)
+          n_hi = max(n_hi, n)
        end do
-       if(berry_nocc_in(i_spin)>n_bands_total) call cq_abort( &
-            "Berry phase: Process.BerryNumOccupied exceeds the number of bands ", &
-            berry_nocc_in(i_spin), n_bands_total)
        if(berry_nocc_in(i_spin)>0) then
-          if(berry_nocc_in(i_spin)/=nocc(i_spin)) call cq_warn(sub_name, &
-               "Number of occupied bands from input differs from count below Ef: ", &
-               berry_nocc_in(i_spin), nocc(i_spin))
+          ! Count given in the input: used as is; the electron count and gap
+          ! checks below still apply
+          if(berry_nocc_in(i_spin)>n_bands_total) call cq_abort( &
+               "Berry phase: Process.BerryNumOccupied exceeds the number of bands ", &
+               berry_nocc_in(i_spin), n_bands_total)
+          if(n_lo/=n_hi) then
+             call cq_warn(sub_name, "Number of bands below Ef changes with k (lowest, highest); "// &
+                  "using Process.BerryNumOccupied ", n_lo, n_hi)
+          else if(berry_nocc_in(i_spin)/=n_lo) then
+             call cq_warn(sub_name, "Number of occupied bands from input differs from count below Ef: ", &
+                  berry_nocc_in(i_spin), n_lo)
+          end if
           nocc(i_spin) = berry_nocc_in(i_spin)
+       else
+          if(n_lo/=n_hi) call cq_abort("Berry phase: number of bands below Ef changes with k (metal?; "// &
+               "set Process.BerryNumOccupied for an insulator) at k-point ", kp_change, n_change)
+          nocc(i_spin) = n_lo
        end if
        if(nocc(i_spin)<1) call cq_abort("Berry phase: no occupied bands for spin ",i_spin)
        homo = maxval(eigenvalues(nocc(i_spin),1:nkp,i_spin))
@@ -578,8 +596,8 @@ contains
        do i_l = 0, pao(i_spec)%greatest_angmom
           npao = npao + (2*i_l+1)*pao(i_spec)%angmom(i_l)%n_zeta_in_angmom
        end do
-       if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from coefficients read "// &
-            "(multi-site support functions are not supported) on atom ", i_atom, npao)
+       if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from the coefficients read "// &
+            "(ion files do not match the run) on atom ", i_atom, npao)
        do ib = 1, nocc
           i_band = band_full_to_active(ib)
           coefT(ib,1:npao) = evec_coeff(1:npao, i_atom, i_band, i_kp, i_spin)
@@ -668,8 +686,8 @@ contains
           do i_l = 0, pao(i_spec)%greatest_angmom
              npao = npao + (2*i_l+1)*pao(i_spec)%angmom(i_l)%n_zeta_in_angmom
           end do
-          if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from coefficients read "// &
-               "(multi-site support functions are not supported) on atom ", i_atom, npao)
+          if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from the coefficients read "// &
+               "(ion files do not match the run) on atom ", i_atom, npao)
           if(pass==2) then
              n = tables(i_atom)%npts
              allocate(tables(i_atom)%idx(n), tables(i_atom)%shift(3,n), tables(i_atom)%val(npao,n), &
@@ -717,8 +735,8 @@ contains
        end do
        if(pass==1) then
           if(mbytes>max_mb) then
-             write(*,fmt='(4x,"PAO tables would need ",f10.1," MB > Process.BerryTableMB = ",f10.1, &
-                  &"; evaluating PAOs for each k-point")') mbytes, max_mb
+             write(*,fmt='(4x,"PAO tables would need ",f10.1," MB > ",f10.1," MB (Process.BerryTableMB, ", &
+                  &"or what Process.BerryMaxMemoryMB leaves); evaluating PAOs for each k-point")') mbytes, max_mb
              deallocate(tables)
              return
           end if
@@ -1299,8 +1317,10 @@ contains
        if(len_trim(line)==0) cycle
        if(line(1:1)=='#') cycle
        key = ' '
-       ! A '/' ends a list-directed read early and would leave values unset
+       ! A '/' ends a list-directed read early and would leave values unset; a
+       ! repeat count (2*0.25) would pass the field count and shift the values
        if(index(line,'/')>0) call bad("'/' in record: "//trim(line))
+       call no_repeat_count
        read(line,*,iostat=ios) key
        if(ios/=0 .or. len_trim(key)==0) call bad("unreadable keyword line: "//trim(line))
        if(fmt_in==0 .and. trim(key)/='BerryFormat') &
@@ -1398,6 +1418,7 @@ contains
              read(lun,'(a)',iostat=ios) line
              if(ios/=0) call bad("truncated Atoms block")
              if(index(line,'/')>0) call bad("'/' in Atoms block")
+             call no_repeat_count
              call fields(6)
              read(line,*,iostat=ios) idum, run%species(i), run%zion(i), run%pos(:,i)
              if(ios/=0) call bad("unreadable line in Atoms block")
@@ -1422,6 +1443,7 @@ contains
              read(lun,'(a)',iostat=ios) line
              if(ios/=0) call bad("truncated string list")
              if(index(line,'/')>0) call bad("'/' in string list")
+             call no_repeat_count
              call fields(2+run%nspin)
              read(line,*,iostat=ios) run%dir(alpha)%kperp(:,i), run%dir(alpha)%x(i,1:run%nspin)
              if(ios/=0) call bad("unreadable line in string list")
@@ -1466,6 +1488,25 @@ contains
       if(nf/=n) call bad("wrong number of fields in record: "//trim(line))
     end subroutine fields
 
+    ! Stop on a field of the form r*c or r* (list-directed repeat count)
+    subroutine no_repeat_count
+      integer :: k, nd
+      logical :: sep
+      nd = 0   ! digits since the start of the field; -1 once it has another character
+      do k = 1, len_trim(line)
+         sep = line(k:k)==' ' .or. line(k:k)==',' .or. line(k:k)==char(9)
+         if(sep) then
+            nd = 0
+         else if(nd>=0 .and. line(k:k)>='0' .and. line(k:k)<='9') then
+            nd = nd + 1
+         else if(nd>0 .and. line(k:k)=='*') then
+            call bad("repeat count (r*value) in record: "//trim(line))
+         else
+            nd = -1
+         end if
+      end do
+    end subroutine no_repeat_count
+
     elemental logical function finite(v)
       real(double), intent(in) :: v
       finite = (v==v) .and. abs(v)<=huge(v)
@@ -1506,14 +1547,21 @@ contains
                trim(runs(i)%splabel(j))//" in "//trim(runs(i)%label)//" is "//trim(species_label(j))// &
                " in ChemicalSpeciesLabel here")
        end do
-       if(i>1 .and. runs(i)%nsp>0 .and. runs(1)%nsp>0) then
-          if(runs(i)%nsp/=runs(1)%nsp) call cq_abort("Berry phase: different species lists in "// &
-               trim(runs(1)%label)//" and "//trim(runs(i)%label))
-          if(.not.all(leqi_vec(runs(i)%splabel, runs(1)%splabel))) call cq_abort("Berry phase: different species "// &
-               "labels in "//trim(runs(1)%label)//" and "//trim(runs(i)%label))
-       end if
        if(i>1) call check_compatible(runs(1), runs(i))
     end do
+    ! Species labels: every file that records them against the first such file
+    do i = 1, berry_n_runs
+       if(runs(i)%nsp>0) exit
+    end do
+    if(i<=berry_n_runs) then
+       do j = i+1, berry_n_runs
+          if(runs(j)%nsp==0) cycle
+          if(runs(j)%nsp/=runs(i)%nsp) call cq_abort("Berry phase: different species lists in "// &
+               trim(runs(i)%label)//" and "//trim(runs(j)%label))
+          if(.not.all(leqi_vec(runs(j)%splabel, runs(i)%splabel))) call cq_abort("Berry phase: different "// &
+               "species labels in "//trim(runs(i)%label)//" and "//trim(runs(j)%label))
+       end do
+    end if
     ! Records missing from old data files: compare every file that has them with
     ! the first such file (check_compatible skips pairs lacking one), as on the
     ! release branch (4b03ed8e)
@@ -1782,7 +1830,7 @@ contains
     end if
     write(*,fmt='(/4x,"Unit displacement pattern du_k/|du|:")')
     do i = 1, natoms
-       write(*,fmt='(6x,i6,2x,a4,3f12.7)') i, species_label(runs(1)%species(i)), du_tot(:,i)/norm_u
+       write(*,fmt='(6x,i6,2x,a,3f12.7)') i, label_field(species_label(runs(1)%species(i))), du_tot(:,i)/norm_u
     end do
     if(n==2 .and. worst>0.1_double) write(*,fmt='(/4x,"Note: one step with max |dphase/2pi| = ",f8.4, &
          &"; check the branch with intermediate structures")') worst
@@ -1875,13 +1923,14 @@ contains
           n_skip = n_skip + 1
           cycle
        else if(nmoved>1) then
-          write(*,fmt='(/4x,"*** Run ",a," moves ",i6," coordinates (a collective distortion).")') &
-               trim(runs(i)%label), nmoved
-          write(*,fmt='(4x,"*** One collective displacement gives only three equations (dP_x, dP_y, dP_z)")')
+          write(*,fmt='(/4x,"*** Run ",a," moves ",i6," Cartesian coordinates (several atoms, or one atom ", &
+               &"off a Cartesian axis).")') trim(runs(i)%label), nmoved
+          write(*,fmt='(4x,"*** Such a displacement gives only three equations (dP_x, dP_y, dP_z)")')
           write(*,fmt='(4x,"*** and cannot determine the 3N x 3 atomic Born effective charges, which need")')
           write(*,fmt='(4x,"*** 3N independent single-atom displacements. Use Process.Job dpo for the mode")')
           write(*,fmt='(4x,"*** effective charge of this distortion. Run skipped.")')
-          call cq_warn(sub_name, "Collective distortion skipped in BEC: "//trim(runs(i)%label), nmoved)
+          call cq_warn(sub_name, "Run moving more than one Cartesian coordinate skipped in BEC: "// &
+               trim(runs(i)%label), nmoved)
           n_skip = n_skip + 1
           cycle
        end if
@@ -1926,8 +1975,8 @@ contains
     write(*,fmt='(4x,"rows a = polarisation, columns b = displacement; C = central (symmetric +/-),")')
     write(*,fmt='(4x,"A = two-sided but asymmetric (first order), F = one-sided, - = missing (zero entries)")')
     do k = 1, natoms
-       write(*,fmt='(/6x,"Atom ",i6,2x,a4,"  Z_ion ",f8.3,"   method (x,y,z): ",3(1x,a1))') k, &
-            species_label(runs(1)%species(k)), runs(1)%zion(k), (method_char(plus(b,k),minus(b,k),sym(b,k)), b=1,3)
+       write(*,fmt='(/6x,"Atom ",i6,2x,a,"  Z_ion ",f8.3,"   method (x,y,z): ",3(1x,a1))') k, &
+            label_field(species_label(runs(1)%species(k))), runs(1)%zion(k), (method_char(plus(b,k),minus(b,k),sym(b,k)), b=1,3)
        do a = 1, 3
           write(*,fmt='(8x,3f14.6)') zstar(a,:,k)
        end do
@@ -1967,7 +2016,8 @@ contains
                "format): neutrality unknown, no ASR-corrected tensors are written")
        end if
        apply_asr = flag_bec_asr .and. neutral
-       if(apply_asr) write(*,fmt='(4x,"Process.BECApplyASR T: output files hold Z* - (1/N) sum_k Z*_k")')
+       if(apply_asr) write(*,fmt='(4x,"Process.BECApplyASR T: BEC_extended.xyz holds Z* - (1/N) sum_k Z*_k ", &
+            &"(BEC_tensors.json holds both)")')
     else
        call cq_warn(sub_name, "Not all atoms and directions displaced: no acoustic sum rule, "// &
             "no extended XYZ file; missing columns are written as zeros with method -")
@@ -1999,6 +2049,20 @@ contains
        same(j) = leqi(a(j), b(j))
     end do
   end function leqi_vec
+
+  ! Species label for column output: at least four characters as before, and
+  ! the whole label followed by a space when longer (no truncation)
+  function label_field(str) result(out)
+
+    implicit none
+
+    character(len=*), intent(in) :: str
+    character(len=:), allocatable :: out
+
+    out = str(1:min(len(str),max(4,len_trim(str)+1)))
+    if(len(out)<4) out = out//repeat(' ',4-len(out))
+    return
+  end function label_field
 
   character(len=1) function method_char(plus, minus, sym)
 
@@ -2054,7 +2118,7 @@ contains
          'bec_tensor_convention="Z[polarization_cartesian,displacement_cartesian]" asr_corrected=', tf, &
          ' bec_finite_difference='//trim(fd)//' pbc="T T T"'
     do k = 1, ref%natoms
-       write(lun,'(a4,3f16.8,9f14.8)') species_label(ref%species(k)), ref%pos(:,k)*BohrToAng, &
+       write(lun,'(a,3f16.8,9f14.8)') label_field(species_label(ref%species(k))), ref%pos(:,k)*BohrToAng, &
             ((zstar(a,1:3,k)), a=1,3)
     end do
     call io_close(lun)
@@ -2200,7 +2264,6 @@ contains
     call io_assign(lun)
     open(unit=lun, file=filename, status='old', iostat=ios)
     if(ios==0) read(lun,'(a)',iostat=ios) first
-    close(unit=lun)
     call io_close(lun)
     if(index(first,'# CONQUEST PostProcessCQ Berry-phase polarisation data')/=1) call cq_abort( &
          "Berry phase: Process.BerryFile names an existing file that is not a Berry-phase data file; "// &
