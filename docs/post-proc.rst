@@ -414,22 +414,24 @@ only *differences* between structures with the same cell are physical.
 
 **Limitations:** insulators; PAO basis sets (not blips); collinear spin
 with at least one occupied band in each spin channel (a fully polarised
-insulator with an empty channel is not supported).  **Not yet tested:**
-multi-site support functions, spin-polarised calculations and meshes
-that are not Gamma-centred; all validation so far used primitive PAOs,
-no spin and ``Diag.GammaCentred T``.  The method needs a gapped, fully
-occupied manifold: ``PostProcessCQ`` checks only that the same number of
-bands lies below the Fermi level at every k-point and that the electron
-count matches, and warns for a small gap.  It does not check that the
-SCF occupations were integer, so use a gap that is large compared with
-the smearing.  ``PostProcessCQ`` runs these jobs serially and stops if
-started on more than one MPI process: start one process per structure.
-It does not check that the SCF converged: check ``Conquest_out`` of every
-run, in particular in a finite-difference campaign, where one
-unconverged run spoils a whole column.  PDB coordinates are read for
-orthorhombic cells only.  (Of the other ``PostProcessCQ`` jobs, coordinate
-conversion, charge density, band densities and STM still assume an
-orthorhombic cell along x, y and z, and stop for any other cell.)
+insulator with an empty channel is not supported); not multi-site support
+functions (the job stops when ``Atom.NumberOfSupports`` differs from the
+number of PAOs).  **Not yet tested:** spin-polarised calculations and
+meshes that are not Gamma-centred; all validation so far used primitive
+PAOs, no spin and ``Diag.GammaCentred T``.  The method needs a gapped,
+fully occupied manifold: ``PostProcessCQ`` checks only that the same
+number of bands lies below the Fermi level at every k-point and that the
+electron count matches, and warns for a small gap.  It does not check
+that the SCF occupations were integer, so use a gap that is large
+compared with the smearing.  ``PostProcessCQ`` runs these jobs serially
+and stops if started on more than one MPI process: start one process per
+structure.  It does not check that the SCF converged: check
+``Conquest_out`` of every run, in particular in a finite-difference
+campaign, where one unconverged run spoils a whole column.  PDB
+coordinates are read for orthorhombic cells only.  (Of the other
+``PostProcessCQ`` jobs, coordinate conversion, charge density, band
+densities and STM still assume an orthorhombic cell along x, y and z,
+and stop for any other cell.)
 
 **The CONQUEST run** must be a static diagonalisation on a
 Monkhorst-Pack mesh (``Diag.MPMesh T``) that writes the coefficients of
@@ -494,7 +496,14 @@ The memory estimate is printed before the calculation: the PAO tables
 wavefunctions on the grid (16 bytes per band and grid point each) and
 the coefficients read.  The wavefunction arrays grow as the number of
 bands times the number of grid points, so large cells need a lot of
-memory.  A data file left by an earlier run is deleted at the start.
+memory.  A data file left by an earlier run is deleted at the start; if
+``Process.BerryFile`` names an existing file that is not a Berry-phase
+data file, the job stops instead.  The wavefunction files must belong to
+the run: the eigenvalue stored with each band must match
+``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
+and k-point; otherwise the job stops.  Fatal input errors give a non-zero
+exit status.  Data files of the release branch's matrix routes (format 3,
+``Overlap`` record) are refused on this branch.
 
 Polarisation change and mode effective charge
 ---------------------------------------------
