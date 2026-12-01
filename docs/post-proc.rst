@@ -566,7 +566,7 @@ for the jobs below.
    Process.BerryNumOccupied int (default: 0, count bands below Ef)
    Process.BerryNumOccupiedDown int (default: Process.BerryNumOccupied)
    Process.BerryFile string (default: BerryPolarisation.dat)
-   Process.BerryTableMB real (default: 4000; memory for storing PAOs on the grid)
+   Process.BerryTableMB real (default: 4000; largest memory for storing PAOs on the grid)
    Process.BerryMaxMemoryMB real (default: 0, no check; stop if the estimated memory is larger)
    Process.BerryOverlap string (default: grid; or matrix, expand, analytic)
    Process.BerryCheckMatrices boolean (default: F; analytic: compare S and X with grid integrals)
@@ -587,22 +587,41 @@ are sampled more finely.  Both need the PAO tables to fit in
 ``Process.BerryTableMB``.  ``analytic`` is ``expand`` with the overlap
 and position matrices calculated as two-centre integrals (Fourier-Bessel
 transforms of the PAOs and real-harmonic coupling coefficients), without
-the grid and without the PAO tables.  The matrices are stored as one block
-per pair of atoms and lattice image in range; their size is printed and
-included in the ``Process.BerryMaxMemoryMB`` check.  The route is recorded
-in ``BerryPolarisation.dat``, and ``dpo`` and ``bec`` refuse to combine
-different routes.  The error of the expansion falls as the inverse square
-of the points per string (in a BaTiO\ :sub:`3` test 0.009 e at 8, 0.002 e
-at 16 points); with it, ``|det M|`` is closer to 1 than with ``grid`` and
-is not a measure of mesh quality.  These options are experimental: tested
-on one system, orthorhombic cells, without spin.
+the real-space grid and without the PAO tables; the wavefunction
+coefficients still come from the CONQUEST run on its grid.  The matrices
+are stored as one block per pair of atoms and lattice image in range.
+The route is recorded in ``BerryPolarisation.dat`` (data file format 2;
+format 1 files are still read), and ``dpo`` and ``bec`` refuse to combine
+different routes; files from older versions carry no route, and a warning
+is then given.  In a BaTiO\ :sub:`3` test the error of the expansion fell
+about as the inverse square of the points per string (0.009 e at 8,
+0.002 e at 16 points).  With the expansion ``|det M|`` is closer to 1
+than with ``grid`` or ``matrix`` (it can exceed 1) and is not a measure
+of mesh quality, so the small-overlap warning is given for ``grid`` and
+``matrix`` only.  These options are experimental: serial, orthorhombic
+cells, primitive PAOs (no multi-site support functions), tested on one
+system with angular momenta up to 2 and without spin.
 
-The memory estimate is printed before the calculation: the PAO tables
-(at most ``Process.BerryTableMB``), four arrays of the occupied
-wavefunctions on the grid (16 bytes per band and grid point each) and
-the coefficients read.  The wavefunction arrays grow as the number of
-bands times the number of grid points, so large cells need a lot of
-memory.  A data file left by an earlier run is deleted at the start.
+The memory estimate is printed before the calculation and checked
+against ``Process.BerryMaxMemoryMB`` at each large allocation:
+
+* all routes: the coefficients read;
+* ``grid``: four arrays of the occupied wavefunctions on the grid (16
+  bytes per band and grid point each), which grow as the number of bands
+  times the number of grid points, so large cells need a lot of memory;
+* ``grid``, ``matrix``, ``expand`` and a ``Process.BerryCheckMatrices``
+  check: the PAO tables at their actual size, built only if they fit in
+  ``Process.BerryTableMB`` and in what ``Process.BerryMaxMemoryMB`` leaves
+  (otherwise ``grid`` evaluates the PAOs for each k-point, and ``matrix``
+  and ``expand`` stop);
+* ``matrix``, ``expand``, ``analytic``: the pair blocks, a pair lookup
+  (atoms squared times lattice images), a dense link matrix (basis size
+  squared) and coefficient work arrays;
+* ``analytic``: the radial tables of the two-centre integrals (32 MB for
+  BaTiO\ :sub:`3` with DZP; they grow as the square of the number of
+  radial functions).
+
+A data file left by an earlier run is deleted at the start.
 
 Polarisation change and mode effective charge
 ---------------------------------------------
@@ -618,8 +637,8 @@ when it does not.  The warning cannot catch every wrong branch: a change
 close to a whole turn wraps to a small one, so small steps along an
 insulating path are a precondition, not something the code can prove.
 All structures must have the same cell, atoms, species and ionic
-charges, spin treatment, k-point mesh and mesh shift; otherwise the job
-stops.  The ionic part uses minimum-image displacements.  From
+charges, spin treatment, k-point mesh, mesh shift and overlap route;
+otherwise the job stops.  The ionic part uses minimum-image displacements.  From
 the total change :math:`\Delta\mathbf{P}` and displacement
 :math:`\Delta\mathbf{u}` the mode effective charge is
 
@@ -684,21 +703,23 @@ difference and ``mixed`` otherwise (the method per column is in
 ``BEC_tensors.json``).
 
 The results depend on the k-point sampling, and the SCF density and the
-Berry phase converge differently.  In a test for the Ti charge in cubic
-BaTiO\ :sub:`3` (LDA) the SCF density needed an 8x8x8 mesh, while Z* still
-changed by 0.009 e between 16x16x16 and 24x24x24 Berry-phase meshes (7.518,
-7.562, 7.570 for 8, 16, 24).  More points along the strings and more
-strings move Z* in opposite directions, so a cubic series can look
-converged when it is not; vary both separately.  Dense Berry-phase meshes
+Berry phase converge differently.  In a test for Z*_zz of Ti in cubic
+BaTiO\ :sub:`3` (LDA), the density from an 8x8x8 SCF reproduced the SCF
+on each Berry-phase mesh to 2e-4 e, while that from a 4x4x4 SCF was 0.03 e
+off; at the 8x8x8 density Z* was 7.518, 7.562 and 7.570 on 8, 16 and 24
+point cubic Berry-phase meshes, so it still changed by 0.009 e between
+the last two (nothing denser was run).  At the 4x4x4 density, more points
+along the strings raised Z* and more strings lowered it, so a cubic
+series can look converged when it is not; vary both separately.  Dense Berry-phase meshes
 need no new SCF: run the SCF with ``IO.DumpChargeDensity T``, then
 CONQUEST again with ``General.LoadRho T`` and ``minE.SelfConsistent F``
 *replacing* any existing ``minE.SelfConsistent`` line (CONQUEST uses the
 first occurrence of a keyword), the dense ``Diag.MPMesh``, and the same
 real-space grid and number of MPI processes; check in ``input.log`` that
 ``minE.SelfConsistent`` is ``F`` and in ``Conquest_out`` that no SCF
-iteration was done.  Then run PostProcessCQ on that run.  The density
-file holds about six significant digits, so eigenvalues on the SCF mesh
-agree with the SCF to about 1e-6 Ha.
+iteration was done.  Then run PostProcessCQ on that run.  In the test,
+the band edges printed from such a run on the SCF mesh agreed with the
+SCF to 1e-6 Ha (the density file holds about six significant digits).
 
 ::
 

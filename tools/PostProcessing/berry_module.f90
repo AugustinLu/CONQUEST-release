@@ -86,6 +86,7 @@ module berry
   end type pao_table
   type(pao_table), allocatable, dimension(:), save :: tables
   logical, save :: tables_built = .false.
+  real(double), save :: table_mb = 0.0_double      ! size of the PAO tables when built (MB)
 
   ! Matrix routes (Process.BerryOverlap matrix, expand, analytic): two-centre
   ! matrices between the PAOs of atom a (at tau_a) and atom b in image L (at
@@ -104,7 +105,7 @@ module berry
   real(double), allocatable, dimension(:,:), save :: Xblk
   complex(double_cplx), allocatable, dimension(:,:), save :: Eblk
 
-  integer, parameter :: berry_format = 1
+  integer, parameter :: berry_format = 2           ! 2: Overlap record (format 1 files are still read)
   real(double), parameter :: kmatch_tol = 1.0e-3_double     ! fractional k tolerance
   real(double), parameter :: string_spread_warn = 0.25_double ! in units of 2pi
   real(double), parameter :: step_warn = 0.25_double          ! in units of 2pi
@@ -136,7 +137,7 @@ contains
     use local, only: nptsx, nptsy, nptsz, grid_x, grid_y, grid_z, &
          berry_mp, berry_mp_shift, berry_direction, berry_file, berry_table_mb, berry_max_mem_mb, evec_coeff, berry_overlap, flag_berry_check_matrices
     use global_module, only: nspin, ni_in_cell, atom_coord, species_glob
-    use species_module, only: charge
+    use species_module, only: charge, nsf_species
     use dimens, only: r_super_x, r_super_y, r_super_z
     use read, only: read_eigenvalues, read_psi_coeffs
     use angular_coeff_routines, only: set_prefac_real, set_fact, set_prefac
@@ -146,7 +147,7 @@ contains
 
     ! Local variables
     type(berry_run) :: run
-    integer :: nfull, i_spin, alpha, p1, p2, i1, i2, j, J_a, i_str, nmax, ngrid, stat, i
+    integer :: nfull, i_spin, alpha, p1, p2, i1, i2, j, J_a, i_str, nmax, ngrid, stat, i, nb_sf
     integer, dimension(3) :: npts, ijk
     integer, dimension(2) :: nocc
     integer, allocatable, dimension(:) :: kfile, string_pt
@@ -189,23 +190,36 @@ contains
     ! Map the full mesh onto the k-points in the files (time reversal)
     call map_mesh(cell, nfull, fmesh, kfile, kconj)
     ! Memory.  grid: four wavefunction-sized arrays (three here, one in
-    ! overlap_phase).  All routes: the coefficients read from the files.  The
-    ! PAO tables (grid, matrix, expand, or a requested check) are capped by
-    ! Process.BerryTableMB; the pair blocks of the matrix routes are added and
-    ! checked when their size is known (alloc_pair_blocks).
+    ! overlap_phase).  Matrix routes: five coefficient-sized work arrays (three
+    ! here, two in matrix_overlap_phase).  All routes: the coefficients read
+    ! from the files.  The PAO tables (grid, matrix, expand, or a requested
+    ! check) are counted at their actual size once known; the arrays of the
+    ! matrix routes are added and checked when their sizes are known.
     mem_coef = real(size(evec_coeff),double)*16.0_double/1.0e6_double
     mem_psi = zero
-    if(berry_overlap=='grid') mem_psi = four*real(nmax,double)*real(ngrid,double)*16.0_double/1.0e6_double
-    mem_tab = zero
-    if(berry_overlap/='analytic' .or. flag_berry_check_matrices) mem_tab = berry_table_mb
-    mem_base = mem_psi + mem_coef + mem_tab
-    write(*,fmt='(4x,"Memory estimate: wavefunctions on grid ",f10.1," MB, coefficients ",f10.1, &
-         &" MB, PAO tables up to ",f10.1," MB")') mem_psi, mem_coef, mem_tab
+    if(berry_overlap=='grid') then
+       mem_psi = four*real(nmax,double)*real(ngrid,double)*16.0_double/1.0e6_double
+    else
+       nb_sf = 0
+       do i = 1, ni_in_cell
+          nb_sf = nb_sf + nsf_species(species_glob(i))
+       end do
+       mem_psi = 16.0_double*(four*real(nb_sf,double)*real(nmax,double) + real(nmax,double)**2)/1.0e6_double
+    end if
+    mem_base = mem_psi + mem_coef
+    write(*,fmt='(4x,"Memory estimate: wavefunctions or coefficient work arrays ",f10.1, &
+         &" MB, coefficients ",f10.1," MB")') mem_psi, mem_coef
     if(berry_max_mem_mb>zero .and. mem_base>berry_max_mem_mb) call cq_abort( &
          "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base, berry_max_mem_mb)
-    ! PAO values on the grid, reused for every k-point if they fit in memory
-    ! (not needed by the analytic route unless its matrices are checked against the grid)
-    if(mem_tab>zero) call build_pao_tables(berry_table_mb)
+    ! PAO values on the grid, reused for every k-point if they fit within
+    ! Process.BerryTableMB and what Process.BerryMaxMemoryMB leaves (not needed
+    ! by the analytic route unless its matrices are checked against the grid)
+    if(berry_overlap/='analytic' .or. flag_berry_check_matrices) then
+       mem_tab = berry_table_mb
+       if(berry_max_mem_mb>zero) mem_tab = min(mem_tab, berry_max_mem_mb - mem_base)
+       call build_pao_tables(mem_tab)
+       mem_base = mem_base + table_mb
+    end if
     ! Set up the run record
     call init_run(run, cell, berry_mp, nspin)
     run%label = '.'
@@ -218,12 +232,13 @@ contains
     if(use_matrix) then
        ! Overlaps from two-centre matrices and coefficients: no wavefunctions on the grid
        if(.not.tables_built .and. berry_overlap/='analytic') call cq_abort("Berry phase: "// &
-            "Process.BerryOverlap "//trim(berry_overlap)//" needs the PAO tables; raise Process.BerryTableMB")
+            "Process.BerryOverlap "//trim(berry_overlap)//" needs the PAO tables; raise Process.BerryTableMB "// &
+            "or Process.BerryMaxMemoryMB")
        if(berry_overlap=='analytic') then
           ! Analytic S and X; on request also compared with the grid integrals
           if(flag_berry_check_matrices) then
              if(.not.tables_built) call cq_abort("Berry phase: Process.BerryCheckMatrices needs the "// &
-                  "PAO tables; raise Process.BerryTableMB")
+                  "PAO tables; raise Process.BerryTableMB or Process.BerryMaxMemoryMB")
              call compare_pair_matrices(cell, gpv, mem_base)   ! leaves the analytic matrices built
           else
              call build_pair_matrices_analytic(cell, mem_base)
@@ -233,7 +248,8 @@ contains
        end if
        if(berry_overlap/='matrix') write(*,fmt='(4x,"Note: with the first-order expansion, |det M| ",&
             &"lacks the second-order reduction and is closer to 1 than with grid or matrix")')
-       allocate(C_first(nb,nmax), C_cur(nb,nmax), C_nxt(nb,nmax))
+       allocate(C_first(nb,nmax), C_cur(nb,nmax), C_nxt(nb,nmax), STAT=stat)
+       if(stat/=0) call cq_abort("Berry phase: cannot allocate coefficient work arrays ",nb,nmax)
        allocate(psi_first(1,1), psi_cur(1,1), psi_nxt(1,1))
     else
        allocate(psi_first(nmax,ngrid), psi_cur(nmax,ngrid), psi_nxt(nmax,ngrid), STAT=stat)
@@ -320,7 +336,10 @@ contains
                 write(*,fmt='(6x,"Spin ",i1," string ",i5," k_perp ",2f9.5," phase/2pi ",f15.11, &
                      &" min|det M|^(1/N) ",f8.5)') i_spin, i_str, run%dir(alpha)%kperp(:,i_str), x, &
                      min_logabs
-                if(min_logabs < 0.7_double) call cq_warn(sub_name, &
+                ! Mesh-quality diagnostic of the exact overlaps only: with the
+                ! first-order expansion |det M| lacks the second-order reduction
+                if(min_logabs < 0.7_double .and. (berry_overlap=='grid' .or. berry_overlap=='matrix')) &
+                     call cq_warn(sub_name, &
                      "Small overlap |det M|^(1/N) on a string: mesh too coarse or not insulating ", &
                      min_logabs)
              end do
@@ -770,8 +789,8 @@ contains
        end do
        if(pass==1) then
           if(mbytes>max_mb) then
-             write(*,fmt='(4x,"PAO tables would need ",f10.1," MB > Process.BerryTableMB = ",f10.1, &
-                  &"; evaluating PAOs for each k-point")') mbytes, max_mb
+             write(*,fmt='(4x,"PAO tables would need ",f10.1," MB > ",f10.1," MB (Process.BerryTableMB, ", &
+                  &"or what Process.BerryMaxMemoryMB leaves); evaluating PAOs for each k-point")') mbytes, max_mb
              deallocate(tables)
              return
           end if
@@ -779,6 +798,7 @@ contains
        end if
     end do
     tables_built = .true.
+    table_mb = mbytes
     return
   end subroutine build_pao_tables
 
@@ -857,17 +877,18 @@ contains
     real(double), dimension(3), intent(in) :: cell
     real(double), intent(in) :: gpv, mem_base
 
-    integer :: a, b, n, m, g, p, q, ngrid, ntot, iL, nu, mu, alpha, pass, id, k
+    integer :: a, b, n, m, g, p, q, ngrid, ntot, iL, nu, mu, alpha, pass, id, k, stat
     integer, dimension(3) :: smin, smax, L, home
     integer, allocatable, dimension(:) :: start, ent_atom, ent_pt, fill
     real(double), dimension(3) :: dg, rg, ra, d, dk
-    real(double) :: w
+    real(double) :: w, mb_scr
     complex(double_cplx), dimension(3) :: ph
 
     dg = (/grid_x, grid_y, grid_z/)
     ngrid = nptsx*nptsy*nptsz
     allocate(boff(ni_in_cell), bnp(ni_in_cell))
     nb = 0
+    n_pair = 0
     smin = huge(1)
     smax = -huge(1)
     ntot = 0
@@ -879,15 +900,24 @@ contains
        smin = min(smin, minval(tables(a)%shift(:,1:tables(a)%npts),dim=2))
        smax = max(smax, maxval(tables(a)%shift(:,1:tables(a)%npts),dim=2))
     end do
+    if(ntot==0) call cq_abort("Berry phase: no grid point lies within any PAO cutoff (grid too coarse)")
     lmin = smin - smax
     nl = 2*(smax - smin) + 1
-    allocate(pair_id(ni_in_cell,ni_in_cell,product(nl)))
+    ! Pair lookup and table entries by grid point: counted against
+    ! Process.BerryMaxMemoryMB together with the pair blocks
+    call check_index_size(real(ni_in_cell,double)**2*product(real(nl,double)))
+    mb_scr = (4.0_double*real(ni_in_cell,double)**2*product(real(nl,double)) + &
+         4.0_double*(two*real(ngrid,double) + two*real(ntot,double)))/1.0e6_double
+    call check_memory(mem_base + mb_scr, "pair lookup and grid entry lists")
+    allocate(pair_id(ni_in_cell,ni_in_cell,product(nl)), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the pair lookup ", product(nl))
     pair_id = 0
     do alpha = 1, 3
        dk(alpha) = twopi/(real(berry_mp(alpha),double)*cell(alpha))
     end do
     ! Table entries grouped by home grid point
-    allocate(start(ngrid+1), fill(ngrid), ent_atom(ntot), ent_pt(ntot))
+    allocate(start(ngrid+1), fill(ngrid), ent_atom(ntot), ent_pt(ntot), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the grid entry lists ", ntot)
     start = 0
     do a = 1, ni_in_cell
        do n = 1, tables(a)%npts
@@ -909,7 +939,7 @@ contains
     end do
     ! Pass 1 finds the pairs (a, b, L) that overlap on the grid; pass 2 integrates
     do pass = 1, 2
-       if(pass==2) call alloc_pair_blocks(want_x, want_x, want_e, mem_base)   ! S only with X (expand, check)
+       if(pass==2) call alloc_pair_blocks(want_x, want_x, want_e, mem_base + mb_scr)   ! S only with X (expand, check)
        do g = 1, ngrid
           home(1) = mod(g-1, nptsx)
           home(2) = mod((g-1)/nptsx, nptsy)
@@ -953,7 +983,7 @@ contains
        end do
        if(pass==1) call index_pairs
     end do
-    deallocate(start, fill, ent_atom, ent_pt)
+    deallocate(start, fill, ent_atom, ent_pt, pair_id)   ! the pair list (pr_*) is kept
     write(*,fmt='(4x,"Matrix route (grid integrals): ",i6," basis functions, ",i7," atom pairs")') nb, n_pair
     return
   end subroutine build_pair_matrices
@@ -967,13 +997,17 @@ contains
   subroutine index_pairs
 
     use global_module, only: ni_in_cell
+    use GenComms, only: cq_abort
 
     implicit none
 
     integer :: a, b, iL, i1, i2, i3, id, off
+    real(double) :: off_r
 
+    if(n_pair==0) call cq_abort("Berry phase: no overlapping pairs of basis functions found")
     allocate(pr_a(n_pair), pr_b(n_pair), pr_L(3,n_pair), pr_off(n_pair))
     off = 0
+    off_r = 0.0_double
     id = 0
     iL = 0
     do i3 = 0, nl(3)-1
@@ -989,6 +1023,8 @@ contains
                    pr_b(id) = b
                    pr_L(:,id) = lmin + (/i1,i2,i3/)
                    pr_off(id) = off
+                   off_r = off_r + real(bnp(a)*bnp(b),double)
+                   call check_index_size(off_r)
                    off = off + bnp(a)*bnp(b)
                 end do
              end do
@@ -1008,7 +1044,6 @@ contains
   subroutine alloc_pair_blocks(want_s, want_x, want_e, mem_base)
 
     use numbers
-    use local, only: berry_max_mem_mb
     use GenComms, only: cq_abort
 
     implicit none
@@ -1024,10 +1059,10 @@ contains
     if(want_s) mb = mb + 8.0_double*real(nel,double)
     if(want_x) mb = mb + 24.0_double*real(nel,double)
     if(want_e) mb = mb + 48.0_double*real(nel,double)
-    mb = mb/1.0e6_double + 16.0_double*real(nb,double)**2/1.0e6_double   ! plus the link matrix
-    write(*,fmt='(4x,"Pair blocks: ",i7," pairs, ",i10," elements, ",f10.1," MB")') n_pair, nel, mb
-    if(berry_max_mem_mb>zero .and. mem_base+mb>berry_max_mem_mb) call cq_abort( &
-         "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base+mb, berry_max_mem_mb)
+    mb = mb/1.0e6_double + 16.0_double*real(nb,double)**2/1.0e6_double   ! plus the dense link matrix Ak
+    write(*,fmt='(4x,"Pair blocks: ",i7," pairs, ",i10," elements, ",f10.1," MB (with the link matrix)")') &
+         n_pair, nel, mb
+    call check_memory(mem_base + mb, "pair blocks")
     stat = 0
     if(want_s) allocate(Sblk(nel), STAT=stat)
     if(stat==0 .and. want_x) allocate(Xblk(nel,3), STAT=stat)
@@ -1055,6 +1090,48 @@ contains
     n_pair = 0
     return
   end subroutine free_pair_blocks
+
+  ! -----------------------------------------------------------
+  ! Subroutine check_memory
+  ! -----------------------------------------------------------
+  !
+  ! Aborts if the estimated memory in use (MB) exceeds Process.BerryMaxMemoryMB
+  !
+  subroutine check_memory(mb, what)
+
+    use numbers
+    use local, only: berry_max_mem_mb
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    real(double), intent(in) :: mb
+    character(len=*), intent(in) :: what
+
+    if(berry_max_mem_mb>zero .and. mb>berry_max_mem_mb) call cq_abort("Berry phase: estimated memory "// &
+         "(MB) with the "//what//" exceeds Process.BerryMaxMemoryMB ", mb, berry_max_mem_mb)
+    return
+  end subroutine check_memory
+
+  ! -----------------------------------------------------------
+  ! Subroutine check_index_size
+  ! -----------------------------------------------------------
+  !
+  ! Aborts if an array size or offset would overflow a default integer
+  !
+  subroutine check_index_size(n)
+
+    use numbers
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    real(double), intent(in) :: n
+
+    if(n > real(huge(1),double)) call cq_abort("Berry phase: pair storage too large for default "// &
+         "integer indices (cell or lattice-image range too large) ", n)
+    return
+  end subroutine check_index_size
 
   ! -----------------------------------------------------------
   ! Subroutine build_pair_matrices_analytic
@@ -1089,6 +1166,8 @@ contains
     real(double), parameter :: kmax = 40.0_double, dd = 0.02_double
     integer :: sp, l, nz, i, j, k, n, nt, ns, nd, ta, tb, LL, MM, p, a, b, alpha, iL, i1, i2, i3
     integer :: la, ma, lb, mb, nza, nzb, ia, ib, lp, mp, s, lmax_pao, lmo, ncol, nzmax, id, kel, nua, mub
+    integer :: lt, stat
+    real(double) :: mb_tab, mb_id
     integer, allocatable, dimension(:,:,:) :: tS     ! (sp,l,nz) -> S transform index
     integer, allocatable, dimension(:,:,:,:) :: tX   ! (sp,l,nz,s) -> X transform index (s=1: l-1, 2: l+1)
     integer, allocatable, dimension(:) :: t_l
@@ -1105,6 +1184,7 @@ contains
     ! Basis indexing as for the grid route
     allocate(boff(ni_in_cell), bnp(ni_in_cell))
     nb = 0
+    n_pair = 0
     do a = 1, ni_in_cell
        boff(a) = nb
        bnp(a) = 0
@@ -1254,9 +1334,17 @@ contains
     end do
     ! Radial integrals I_L(d) = int k^2 At(k) Bt(k) j_L(kd) dk for every pair of transforms
     ! (a-side: S or X, b-side: S) and L, by one matrix product per L
+    ! (L up to la + lb + 1 <= 2 lmax + 1); counted against Process.BerryMaxMemoryMB
     nd = int(two*maxval(rmax_sp)/dd) + 4
     ncol = nt*ns
-    allocate(jl(nd,nk), wcol(nk,ncol), tabI(nd,ncol,0:lang))
+    lt = 2*lmax_pao + 1
+    mb_tab = 8.0_double*real(nd,double)*real(ncol,double)*real(lt+1,double)/1.0e6_double
+    write(*,fmt='(4x,"Analytic radial tables: ",f10.1," MB (",f10.1," MB while built)")') mb_tab, &
+         mb_tab + 8.0_double*(real(nd,double)*real(nk,double) + real(nk,double)*real(ncol,double))/1.0e6_double
+    call check_memory(mem_base + mb_tab + 8.0_double*(real(nd,double)*real(nk,double) + &
+         real(nk,double)*real(ncol,double))/1.0e6_double, "analytic radial tables")
+    allocate(jl(nd,nk), wcol(nk,ncol), tabI(nd,ncol,0:lt), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the analytic radial tables ", nd, ncol)
     do k = 1, nk
        do tb = 1, ns
           do ta = 1, nt
@@ -1264,7 +1352,7 @@ contains
           end do
        end do
     end do
-    do LL = 0, lang
+    do LL = 0, lt
        do k = 1, nk
           do j = 1, nd
              jl(j,k) = sph_bessel(LL, kk(k)*dd*real(j-1,double))
@@ -1274,7 +1362,11 @@ contains
     end do
     deallocate(jl, wcol)
     ! Pairs of atoms and lattice vectors within range
-    allocate(pair_id(ni_in_cell,ni_in_cell,product(nl)))
+    call check_index_size(real(ni_in_cell,double)**2*product(real(nl,double)))
+    mb_id = 4.0_double*real(ni_in_cell,double)**2*product(real(nl,double))/1.0e6_double
+    call check_memory(mem_base + mb_tab + mb_id, "pair lookup")
+    allocate(pair_id(ni_in_cell,ni_in_cell,product(nl)), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the pair lookup ", product(nl))
     pair_id = 0
     iL = 0
     do i3 = 0, nl(3)-1
@@ -1294,7 +1386,8 @@ contains
        end do
     end do
     call index_pairs
-    call alloc_pair_blocks(.true., .true., .false., mem_base)
+    deallocate(pair_id)   ! the pair list (pr_*) is kept
+    call alloc_pair_blocks(.true., .true., .false., mem_base + mb_tab)
     ! Matrix elements of every pair
     do id = 1, n_pair
        a = pr_a(id)
@@ -1507,20 +1600,22 @@ contains
   !
   ! Builds S and X on the grid, then analytically, and prints the largest
   ! differences (validation of the analytic two-centre integrals).  Leaves
-  ! the module arrays unallocated.
+  ! the analytic matrices built for process_berry.
   !
   subroutine compare_pair_matrices(cell, gpv, mem_base)
 
     use numbers
     use global_module, only: ni_in_cell
+    use GenComms, only: cq_abort
 
     implicit none
 
     real(double), dimension(3), intent(in) :: cell
     real(double), intent(in) :: gpv, mem_base
 
-    integer :: id, jd, a, b, iL, k, nel, g
+    integer :: id, jd, a, b, iL, k, nel, g, stat
     integer, dimension(3) :: lmin_g, nl_g, L, worst_s, worst_x
+    real(double) :: mb_saved
     integer, allocatable, dimension(:) :: ga, gb, goff
     integer, allocatable, dimension(:,:) :: gL
     integer, allocatable, dimension(:,:,:) :: gid
@@ -1532,20 +1627,32 @@ contains
     ! Grid integrals, kept aside
     call build_pair_matrices(.false., .true., cell, gpv, mem_base)
     nel = size(Sblk)
+    lmin_g = lmin
+    nl_g = nl
+    ! The copies stay allocated while the analytic matrices are built
+    mb_saved = (32.0_double*real(nel,double) + 24.0_double*real(n_pair,double) + &
+         4.0_double*real(ni_in_cell,double)**2*product(real(nl_g,double)))/1.0e6_double
+    call check_memory(mem_base + mb_saved + 32.0_double*real(nel,double)/1.0e6_double, &
+         "grid matrices kept for the check")
     allocate(Sg(nel), Xg(nel,3), ga(n_pair), gb(n_pair), gL(3,n_pair), goff(n_pair), seen(n_pair), &
-         gid(ni_in_cell,ni_in_cell,size(pair_id,3)))
+         gid(ni_in_cell,ni_in_cell,product(nl_g)), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the copies of the grid matrices ", nel)
     Sg = Sblk
     Xg = Xblk
     ga = pr_a
     gb = pr_b
     gL = pr_L
     goff = pr_off
-    gid = pair_id
-    lmin_g = lmin
-    nl_g = nl
+    ! Lookup (a, b, L) -> grid pair, rebuilt from the pair list
+    gid = 0
+    do jd = 1, n_pair
+       L = gL(:,jd)
+       iL = 1 + (L(1)-lmin_g(1)) + nl_g(1)*((L(2)-lmin_g(2)) + nl_g(2)*(L(3)-lmin_g(3)))
+       gid(ga(jd),gb(jd),iL) = jd
+    end do
     call free_pair_blocks
     ! Analytic integrals (kept for the calculation)
-    call build_pair_matrices_analytic(cell, mem_base)
+    call build_pair_matrices_analytic(cell, mem_base + mb_saved)
     ! Largest differences over the union of the two pair sets (a missing pair counts as zero)
     ds = zero
     dx = zero
@@ -1653,6 +1760,7 @@ contains
     use numbers
     use dimens, only: r_super_x, r_super_y, r_super_z
     use global_module, only: ni_in_cell, atom_coord
+    use GenComms, only: cq_abort
 
     implicit none
 
@@ -1662,7 +1770,7 @@ contains
     logical, intent(in) :: expand
     real(double), intent(out) :: arg, logabs
 
-    integer :: a, b, id, i1, i2, j1, j2, o, na, nbb, mu
+    integer :: a, b, id, i1, i2, j1, o, na, nbb, mu, stat
     real(double), dimension(3) :: cell, kb, d
     real(double) :: t
     complex(double_cplx) :: ph
@@ -1670,7 +1778,8 @@ contains
 
     cell = (/r_super_x, r_super_y, r_super_z/)
     kb = k2 - half*dk
-    allocate(Ak(nb,nb), Wk(nb,n), Mk(n,n))
+    allocate(Ak(nb,nb), Wk(nb,n), Mk(n,n), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the link matrices ", nb, n)
     Ak = cmplx(zero,zero,double_cplx)
     ! Sum over the stored pair blocks (a, b, L)
     do id = 1, n_pair
@@ -1951,8 +2060,8 @@ contains
   ! -----------------------------------------------------------
   !
   ! Reads and validates a data file written by write_berry_file: every
-  ! keyword is required once (NOcc and Shift are optional, for files from
-  ! early versions, and then recorded as unknown), BerryFormat comes first,
+  ! keyword is required once (NOcc, Shift and Overlap are optional, for files
+  ! from early versions, and then recorded as unknown), BerryFormat comes first,
   ! records hold exactly the expected fields, and every number must be
   ! readable and finite.
   !
@@ -1970,7 +2079,7 @@ contains
     integer :: lun, i, idum, alpha, nstr, ios, fmt_in
     real(double) :: extra
     character(len=512) :: line
-    character(len=32) :: key
+    character(len=32) :: key, val
     logical :: exists, have_cell, have_nspin, have_sf, have_mesh, have_shift, have_atoms, have_nocc
     logical, dimension(3) :: have_dir
 
@@ -1983,6 +2092,7 @@ contains
     run%nocc = 0
     run%dir(:)%nstr = 0
     run%shift = zero
+    run%overlap = ''
     fmt_in = 0
     have_cell = .false.
     have_nspin = .false.
@@ -2008,7 +2118,7 @@ contains
           if(fmt_in/=0) call bad("duplicate BerryFormat")
           read(line,*,iostat=ios) key, fmt_in
           if(ios/=0) call bad("unreadable BerryFormat")
-          if(fmt_in/=berry_format) call cq_abort("Berry phase: unknown data file format in "// &
+          if(fmt_in<1 .or. fmt_in>berry_format) call cq_abort("Berry phase: unknown data file format in "// &
                trim(filename), fmt_in)
        case('Cell')
           if(have_cell) call bad("duplicate Cell")
@@ -2048,8 +2158,13 @@ contains
           have_nocc = .true.
        case('Overlap')
           if(len_trim(run%overlap)>0) call bad("duplicate Overlap")
-          read(line,*,iostat=ios) key, run%overlap
-          if(ios/=0 .or. len_trim(run%overlap)==0) call bad("unreadable Overlap")
+          read(line,*,iostat=ios) key, val
+          if(ios/=0) call bad("unreadable Overlap")
+          if(trim(val)/='grid' .and. trim(val)/='matrix' .and. trim(val)/='expand' .and. &
+               trim(val)/='analytic') call bad("Overlap must be grid, matrix, expand or analytic")
+          run%overlap = val
+          read(line,*,iostat=ios) key, val, key
+          if(ios==0) call bad("extra text after Overlap")
        case('NAtoms')
           if(run%natoms/=0) call bad("duplicate NAtoms")
           read(line,*,iostat=ios) key, run%natoms
@@ -2134,7 +2249,7 @@ contains
 
     type(berry_run), allocatable, dimension(:), intent(out) :: runs
 
-    integer :: i
+    integer :: i, j
 
     if(berry_n_runs<2) call cq_abort("Berry phase: need at least two runs in Process.PolarisationRuns")
     allocate(runs(berry_n_runs))
@@ -2146,11 +2261,46 @@ contains
             "in "//trim(runs(i)%label)//" exceeds the number of species in Conquest_input ", n_species)
        if(i>1) call check_compatible(runs(1), runs(i))
     end do
-    ! Old data files lack these records; they are then not compared
+    ! Records missing from old data files: compare the files that have them
+    ! with the first such file (check_compatible skips pairs lacking one)
+    do i = 1, berry_n_runs
+       if(runs(i)%have_shift) exit
+    end do
+    if(i<=berry_n_runs) then
+       do j = i+1, berry_n_runs
+          if(runs(j)%have_shift .and. any(abs(runs(j)%shift-runs(i)%shift)>1.0e-8_double)) &
+               call cq_abort("Berry phase: different k-point mesh shifts in "//trim(runs(i)%label)// &
+               " and "//trim(runs(j)%label))
+       end do
+    end if
+    do i = 1, berry_n_runs
+       if(runs(i)%have_nocc) exit
+    end do
+    if(i<=berry_n_runs) then
+       do j = i+1, berry_n_runs
+          if(runs(j)%have_nocc) then
+             if(any(runs(j)%nocc(1:runs(j)%nspin)/=runs(i)%nocc(1:runs(j)%nspin))) call cq_abort( &
+                  "Berry phase: different numbers of occupied bands in "//trim(runs(i)%label)// &
+                  " and "//trim(runs(j)%label))
+          end if
+       end do
+    end if
+    do i = 1, berry_n_runs
+       if(len_trim(runs(i)%overlap)>0) exit
+    end do
+    if(i<=berry_n_runs) then
+       do j = i+1, berry_n_runs
+          if(len_trim(runs(j)%overlap)>0 .and. runs(j)%overlap/=runs(i)%overlap) call cq_abort( &
+               "Berry phase: different Process.BerryOverlap ("//trim(runs(i)%overlap)//", "// &
+               trim(runs(j)%overlap)//") in "//trim(runs(i)%label)//" and "//trim(runs(j)%label))
+       end do
+    end if
     if(.not.all(runs(:)%have_shift)) call cq_warn("load_runs", "Mesh shift not recorded in some data "// &
-         "files (old format): shifts not compared")
+         "files (old format): those shifts not compared")
     if(.not.all(runs(:)%have_nocc)) call cq_warn("load_runs", "Occupied bands not recorded in some data "// &
-         "files (old format): band counts not compared")
+         "files (old format): those band counts not compared")
+    if(any(len_trim(runs(:)%overlap)==0)) call cq_warn("load_runs", "Overlap route not recorded in "// &
+         "some data files (old format): rerun them if they may come from a different Process.BerryOverlap")
     return
   end subroutine load_runs
 
