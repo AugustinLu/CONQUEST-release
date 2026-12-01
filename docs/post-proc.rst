@@ -655,10 +655,16 @@ versions without ``NOcc``).  The header of ``BEC_extended.xyz`` states
 difference and ``mixed`` otherwise (the method per column is in
 ``BEC_tensors.json``).
 
-The finite-difference results depend on the k-point sampling along the
-strings, which is the SCF mesh: for the Ti charge in cubic BaTiO\ :sub:`3`
-meshes of 4, 6 and 8 points gave 7.515, 7.501 and 7.531, not a monotonic
-series, so allow about 0.03 e for sampling at such meshes.
+The results depend on the k-point sampling of the Berry phase, which
+converges more slowly than the SCF: for the Ti charge in cubic
+BaTiO\ :sub:`3` (LDA) the SCF is converged at a 4x4x4 mesh, but Z* rises
+from 7.512 with a 4x4x4 Berry-phase mesh to 7.570 with 24x24x24.  More
+points along the strings and more strings move Z* in opposite
+directions, so a cubic series can look converged when it is not; vary
+both separately.  Dense meshes need no new SCF: run the SCF with
+``IO.DumpChargeDensity T``, then CONQUEST again with ``General.LoadRho
+T``, ``minE.SelfConsistent F`` and the dense ``Diag.MPMesh`` (same number
+of MPI processes), and PostProcessCQ on that run.
 
 ::
 
