@@ -37,6 +37,8 @@ contains
 
     ! Load the Conquest_input files
     call load_input
+    ! Remove outputs of an earlier Berry-phase job before anything can fail
+    call clear_berry_outputs
     ! Now scan for parameters
     ! Distance units
     tmp = fdf_string(8,'General.DistanceUnits','bohr')
@@ -983,5 +985,77 @@ contains
     if(stat/=0) call cq_abort("Error allocating species_file in allocate_species_vars: ",            n_species,stat)
     return
   end subroutine allocate_species_vars
+
+  ! Outputs of an earlier Berry-phase job must not survive a failed run, so they
+  ! are removed as soon as the job is known, before anything else can fail:
+  ! pol: Process.BerryFile (only if it is a Berry-phase data file; any other
+  ! file at that path stops the job); bec: BEC_extended.xyz and BEC_tensors.json
+  subroutine clear_berry_outputs
+
+    use input_module, only: fdf_string, leqi
+
+    implicit none
+
+    character(len=3) :: job
+    character(len=80) :: filename
+
+    job = fdf_string(3,'Process.Job','pos')
+    if(leqi(job,'pol')) then
+       filename = fdf_string(80,'Process.BerryFile','BerryPolarisation.dat')
+       call check_berry_output(trim(filename))
+       call remove_file(trim(filename))
+    else if(leqi(job,'bec')) then
+       call remove_file('BEC_extended.xyz')
+       call remove_file('BEC_tensors.json')
+    end if
+    return
+  end subroutine clear_berry_outputs
+
+  subroutine check_berry_output(filename)
+
+    use input_module, only: io_assign, io_close
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    character(len=*), intent(in) :: filename
+
+    integer :: lun, ios
+    logical :: exists
+    character(len=80) :: first
+
+    inquire(file=filename, exist=exists)
+    if(.not.exists) return
+    first = ' '
+    call io_assign(lun)
+    open(unit=lun, file=filename, status='old', iostat=ios)
+    if(ios==0) read(lun,'(a)',iostat=ios) first
+    call io_close(lun)
+    if(index(first,'# CONQUEST PostProcessCQ Berry-phase polarisation data')/=1) call cq_abort( &
+         "Berry phase: Process.BerryFile names an existing file that is not a Berry-phase data file; "// &
+         "not overwriting "//filename)
+    return
+  end subroutine check_berry_output
+
+  subroutine remove_file(filename)
+
+    use input_module, only: io_assign, io_close
+
+    implicit none
+
+    character(len=*), intent(in) :: filename
+
+    integer :: lun, ios
+    logical :: exists
+
+    inquire(file=filename, exist=exists)
+    if(.not.exists) return
+    call io_assign(lun)
+    open(unit=lun, file=filename, status='old', iostat=ios)
+    if(ios==0) close(unit=lun, status='delete')
+    call io_close(lun)
+    write(*,fmt='(4x,"Removed ",a," from an earlier run")') filename
+    return
+  end subroutine remove_file
 
 end module read

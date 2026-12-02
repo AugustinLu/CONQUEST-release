@@ -139,7 +139,8 @@ contains
 
     use numbers
     use local, only: nptsx, nptsy, nptsz, grid_x, grid_y, grid_z, &
-         berry_mp, berry_mp_shift, berry_direction, berry_file, berry_table_mb, berry_max_mem_mb, evec_coeff, berry_overlap, flag_berry_check_matrices
+         berry_mp, berry_mp_shift, berry_direction, berry_file, berry_table_mb, berry_max_mem_mb, evec_coeff, &
+         berry_overlap, flag_berry_check_matrices
     use global_module, only: nspin, ni_in_cell, atom_coord, species_glob
     use species_module, only: charge, nsf_species, n_species, species_label
     use dimens, only: r_super_x, r_super_y, r_super_z
@@ -166,10 +167,8 @@ contains
     character(len=*), parameter :: sub_name = "process_berry"
 
     call check_serial
-    ! A data file from an earlier run must not survive a failed run; any other
-    ! file at that path is left alone and the job stops
-    call check_berry_output(trim(berry_file))
-    call remove_file(trim(berry_file))
+    ! A data file from an earlier run was removed when the input was read
+    ! (clear_berry_outputs in read_module)
     cell = (/r_super_x, r_super_y, r_super_z/)
     npts = (/nptsx, nptsy, nptsz/)
     dg = (/grid_x, grid_y, grid_z/)
@@ -665,7 +664,8 @@ contains
        do i_l = 0, pao(i_spec)%greatest_angmom
           npao = npao + (2*i_l+1)*pao(i_spec)%angmom(i_l)%n_zeta_in_angmom
        end do
-       if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from coefficients read "// &
+       if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) &
+            call cq_abort("Berry phase: PAO count differs from coefficients read "// &
             "(internal check) on atom ", i_atom, npao)
        do ib = 1, nocc
           i_band = band_full_to_active(ib)
@@ -755,7 +755,8 @@ contains
           do i_l = 0, pao(i_spec)%greatest_angmom
              npao = npao + (2*i_l+1)*pao(i_spec)%angmom(i_l)%n_zeta_in_angmom
           end do
-          if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from coefficients read "// &
+          if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) &
+               call cq_abort("Berry phase: PAO count differs from coefficients read "// &
                "(internal check) on atom ", i_atom, npao)
           if(pass==2) then
              n = tables(i_atom)%npts
@@ -2293,8 +2294,10 @@ contains
       integer, intent(in) :: n
       integer :: k, nf
       logical :: in_field, sep
-      ! A repeat count (2*0.25) would let a list-directed read skip a field
+      ! A repeat count (2*0.25) or an empty field between commas (0,,0) would
+      ! let a list-directed read skip or keep a value; the writer uses spaces only
       if(index(line,'*')>0) call bad("'*' in record: "//trim(line))
+      if(index(line,',')>0) call bad("',' in record: "//trim(line))
       nf = 0
       in_field = .false.
       do k = 1, len_trim(line)
@@ -2673,8 +2676,7 @@ contains
     character(len=*), parameter :: sub_name = "process_bec"
 
     call check_serial
-    call remove_file('BEC_extended.xyz')
-    call remove_file('BEC_tensors.json')
+    ! Outputs of an earlier run were removed when the input was read
     call load_runs(runs)
     n = size(runs)
     natoms = runs(1)%natoms
@@ -2990,55 +2992,6 @@ contains
     return
   end function json_string
 
-  ! -----------------------------------------------------------
-  ! Subroutine remove_file
-  ! -----------------------------------------------------------
-  subroutine check_berry_output(filename)
-
-    use input_module, only: io_assign, io_close
-    use GenComms, only: cq_abort
-
-    implicit none
-
-    character(len=*), intent(in) :: filename
-
-    integer :: lun, ios
-    logical :: exists
-    character(len=80) :: first
-
-    inquire(file=filename, exist=exists)
-    if(.not.exists) return
-    first = ' '
-    call io_assign(lun)
-    open(unit=lun, file=filename, status='old', iostat=ios)
-    if(ios==0) read(lun,'(a)',iostat=ios) first
-    call io_close(lun)
-    if(index(first,'# CONQUEST PostProcessCQ Berry-phase polarisation data')/=1) call cq_abort( &
-         "Berry phase: Process.BerryFile names an existing file that is not a Berry-phase data file; "// &
-         "not overwriting "//filename)
-    return
-  end subroutine check_berry_output
-
-  subroutine remove_file(filename)
-
-    use input_module, only: io_assign, io_close
-
-    implicit none
-
-    character(len=*), intent(in) :: filename
-
-    integer :: lun, ios
-    logical :: exists
-
-    inquire(file=filename, exist=exists)
-    if(.not.exists) return
-    call io_assign(lun)
-    open(unit=lun, file=filename, status='old', iostat=ios)
-    if(ios==0) close(unit=lun, status='delete')
-    call io_close(lun)
-    write(*,fmt='(4x,"Removed ",a," from an earlier run")') filename
-    return
-  end subroutine remove_file
 
   subroutine write_json_matrix(lun, z)
 

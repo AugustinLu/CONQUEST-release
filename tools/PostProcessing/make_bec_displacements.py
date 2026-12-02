@@ -7,7 +7,9 @@ Every run directory receives a copy of the reference Conquest_input (with
 ``Process.Job pol`` and ``Process.BerryDirection 0`` set so that
 PostProcessCQ writes the Berry-phase data for all three directions), the
 displaced coordinates and the files listed with --copy (the *.ion files of
-REF by default).  The coordinates are written to the base name of
+REF by default), at the same relative paths.  With General.PAOFromFiles T
+the ion files named in ChemicalSpeciesLabel are copied as well (relative
+paths inside REF; absolute paths are used as they are).  The coordinates are written to the base name of
 IO.Coordinates inside each run directory; IO.Coordinates is set to that
 name and any Process.Coordinates is removed, so that CONQUEST and
 PostProcessCQ both read the displaced structure.  A Conquest_input for the
@@ -18,7 +20,7 @@ are replaced with CONQUEST's label matching (case and the characters
 
 Workflow:
     make_bec_displacements.py REF OUT --delta 0.02
-    for d in OUT/ref OUT/a*; do (cd $d; mpirun Conquest; PostProcessCQ); done
+    for d in OUT/ref OUT/a*; do (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"; done
     cd OUT && PostProcessCQ          # Process.Job bec
 
 The reference Conquest_input must already be set up for the Berry phase:
@@ -31,6 +33,7 @@ import argparse
 import math
 import os
 import re
+import shlex
 import shutil
 import sys
 
@@ -101,6 +104,35 @@ def string_value(value):
             sys.exit(f"Unclosed quote in value {value!r}")
         return v[1:end]
     return v
+
+
+def read_block(path, name):
+    """Lines of the first block ``name`` (CONQUEST label matching), comments removed."""
+    lines, inside = [], False
+    with open(path) as fh:
+        for raw in fh:
+            line = strip_comment(raw).strip()
+            low = line.lower()
+            if low.startswith("%endblock"):
+                if inside:
+                    return lines
+            elif low.startswith("%block"):
+                parts = line.split()
+                inside = len(parts) > 1 and norm_label(parts[1]) == norm_label(name)
+            elif inside and line:
+                lines.append(line)
+    return lines if inside else []
+
+
+def relative_inside(path, what):
+    """A relative path that stays inside the reference directory, normalised."""
+    if os.path.isabs(path):
+        sys.exit(f"{what} {path}: an absolute path cannot be copied into the run directories")
+    norm = os.path.normpath(path)
+    if norm == "." or norm.startswith(".." + os.sep) or norm == "..":
+        sys.exit(f"{what} {path} lies outside the reference directory; copy it into REF "
+                 "or give an absolute path in Conquest_input")
+    return norm
 
 
 def is_true(value):
@@ -259,6 +291,13 @@ def main():
     lengths = [cell[i][i] for i in range(3)]  # in file units
     if any(not (L > 0) for L in lengths):
         sys.exit("Cell lengths must be positive")
+    # Every run writes its own data file, read back by the bec step from each
+    # run directory: the name must not lead out of the directory
+    berry_file = string_value(get(keys, "Process.BerryFile"))
+    if berry_file is not None and (berry_file in ("", ".", "..") or "/" in berry_file
+                                   or os.sep in berry_file):
+        sys.exit(f"Process.BerryFile {berry_file!r}: give a plain file name (no directory); "
+                 "each run directory needs its own data file")
     berry_dir = get(keys, "Process.BerryDirection")
     if berry_dir is not None and first_token(berry_dir) != "0":
         print(f"Note: Process.BerryDirection {first_token(berry_dir)} in REF is replaced by 0 "
@@ -271,19 +310,40 @@ def main():
     generated = {coord_name, "Conquest_input"}
     if coord_name in ("", "Conquest_input"):
         sys.exit(f"Unusable coordinate file name '{coord_path}'")
+    if berry_file is not None:
+        generated.add(berry_file)
     copies = args.copy
     if copies is None:
         copies = sorted(f for f in os.listdir(args.ref) if f.endswith(".ion"))
+    copies = [relative_inside(f, "--copy") for f in copies]
+    # Ion files named in ChemicalSpeciesLabel (General.PAOFromFiles T)
+    if is_true(get(keys, "General.PAOFromFiles", "F")):
+        for line in read_block(inp, "ChemicalSpeciesLabel"):
+            try:
+                toks = shlex.split(line)
+            except ValueError:
+                sys.exit(f"Cannot read ChemicalSpeciesLabel line {line!r}")
+            if len(toks) < 4:
+                sys.exit(f"General.PAOFromFiles T but no ion file in ChemicalSpeciesLabel line {line!r}")
+            if not os.path.isabs(toks[3]):
+                f = relative_inside(toks[3], "Ion file")
+                if f not in copies:
+                    copies.append(f)
     seen = set()
     for f in copies:
-        base = os.path.basename(f)
-        if base in generated:
-            sys.exit(f"--copy {f} would overwrite the generated {base}")
-        if base in seen:
-            sys.exit(f"--copy lists two files named {base}")
-        seen.add(base)
+        if f in generated:
+            sys.exit(f"--copy {f} would overwrite the generated {f}")
+        if f in seen:
+            sys.exit(f"--copy lists {f} twice")
+        seen.add(f)
         if not os.path.isfile(os.path.join(args.ref, f)):
             sys.exit(f"--copy: {os.path.join(args.ref, f)} not found")
+
+    def copy_into(d):
+        for f in copies:  # same relative path as in REF
+            dest = os.path.join(d, f)
+            os.makedirs(os.path.dirname(dest) or d, exist_ok=True)
+            shutil.copy2(os.path.join(args.ref, f), dest)
     text = open(inp).read()
     common = {"IO.Coordinates": coord_name, "Process.Coordinates": None}
     run_text = set_keys(text, dict(common, **{"Process.Job": "pol", "Process.BerryDirection": "0"}))
@@ -294,8 +354,7 @@ def main():
     def make_run(name, new_atoms):
         d = os.path.join(args.out, name)
         os.makedirs(d)
-        for f in copies:  # dependencies first, generated files last
-            shutil.copy2(os.path.join(args.ref, f), os.path.join(d, os.path.basename(f)))
+        copy_into(d)  # dependencies first, generated files last
         write_coords(os.path.join(d, coord_name), cell, new_atoms)
         with open(os.path.join(d, "Conquest_input"), "w") as fh:
             fh.write(run_text)
@@ -331,8 +390,7 @@ def main():
                 make_run(name, new)
                 check_step(name, i, b, s)
 
-    for f in copies:
-        shutil.copy2(os.path.join(args.ref, f), os.path.join(args.out, os.path.basename(f)))
+    copy_into(args.out)
     write_coords(os.path.join(args.out, coord_name), cell, atoms)
     bec_text = set_keys(text, dict(common, **{"Process.Job": "bec"}),
                         {"Process.PolarisationRuns": runs})

@@ -629,9 +629,12 @@ against ``Process.BerryMaxMemoryMB`` at each large allocation:
   BaTiO\ :sub:`3` with DZP; they grow as the square of the number of
   radial functions).
 
-A data file left by an earlier run is deleted at the start; if
-``Process.BerryFile`` names an existing file that is not a Berry-phase
-data file, the job stops instead.  The wavefunction files must belong to
+A data file left by an earlier run is deleted as soon as the input is
+loaded, before anything else that can fail (``bec`` likewise deletes
+``BEC_extended.xyz`` and ``BEC_tensors.json``); if ``Process.BerryFile``
+names an existing file that is not a Berry-phase data file, the job
+stops instead.  Data-file records are separated by spaces only: ``/``,
+``*`` and ``,`` are refused.  The wavefunction files must belong to
 the run: the eigenvalue stored with each band must match
 ``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
 and k-point; otherwise the job stops, as it does when an input file is
@@ -754,14 +757,22 @@ final step.  The displaced coordinates are written to the base name of
 any ``Process.Coordinates`` is removed, so that CONQUEST and
 ``PostProcessCQ`` read the same structure.  Keywords are replaced under
 any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored).
-By default the ``*.ion`` files of the reference are copied; ``--copy``
-lists other files and may not name a generated file:
+By default the ``*.ion`` files of the reference are copied, and with
+``General.PAOFromFiles T`` the ion files named in
+``ChemicalSpeciesLabel``; ``--copy`` lists other files, which keep their
+path relative to the reference directory and may not name a generated
+file or lie outside that directory.  ``Process.BerryFile``, if set, must
+be a plain file name, since each run needs its own data file.  Run
+PostProcessCQ only after CONQUEST succeeded (``&&``), so that it cannot
+read the wavefunctions of an earlier run:
 
 ::
 
    python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
-   # run Conquest, then PostProcessCQ, in bec_dir/ref and every bec_dir/a*
-   cd bec_dir; PostProcessCQ
+   for d in bec_dir/ref bec_dir/a*; do
+      (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"
+   done
+   cd bec_dir && PostProcessCQ
 
 A displacement of 0.01-0.02 bohr is usually suitable; check the
 convergence with the displacement (e.g. compare :math:`\pm 0.02` and
