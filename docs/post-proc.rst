@@ -504,9 +504,12 @@ actual size, if they fit within ``Process.BerryTableMB`` and what
 ``Process.BerryMaxMemoryMB`` leaves; otherwise the PAOs are evaluated
 again for every k-point, which is slower.  The wavefunction arrays grow
 as the number of bands times the number of grid points, so large cells
-need a lot of memory.  A data file left by an earlier run is deleted at the start; if
-``Process.BerryFile`` names an existing file that is not a Berry-phase
-data file, the job stops instead.  The wavefunction files must belong to
+need a lot of memory.  A data file left by an earlier run is deleted as soon as the input is
+loaded, before anything else that can fail (``bec`` likewise deletes
+``BEC_extended.xyz`` and ``BEC_tensors.json``); if ``Process.BerryFile``
+names an existing file that is not a Berry-phase data file, the job
+stops instead.  Data-file records are separated by spaces only: ``/``,
+``,`` and repeat counts (``2*0.25``) are refused.  The wavefunction files must belong to
 the run: the eigenvalue stored with each band must match
 ``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
 and k-point; otherwise the job stops.  A missing ``eigenvalues.dat``,
@@ -624,14 +627,22 @@ any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored).
 A coordinate file name containing spaces is read as CONQUEST reads it
 (the rest of the line) and written in quotes; Fortran exponents
 (``1.0D+01``) are accepted in the coordinate file.  By default the
-``*.ion`` files of the reference are copied; ``--copy`` lists other files
-and may not name a generated file:
+``*.ion`` files of the reference are copied, and with
+``General.PAOFromFiles T`` the ion files named in
+``ChemicalSpeciesLabel``; ``--copy`` lists other files, which keep their
+path relative to the reference directory and may not name a generated
+file or lie outside that directory.  ``Process.BerryFile``, if set, must
+be a plain file name, since each run needs its own data file.  Run
+PostProcessCQ only after CONQUEST succeeded (``&&``), so that it cannot
+read the wavefunctions of an earlier run:
 
 ::
 
    python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
-   # run Conquest, then PostProcessCQ, in bec_dir/ref and every bec_dir/a*
-   cd bec_dir; PostProcessCQ
+   for d in bec_dir/ref bec_dir/a*; do
+      (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"
+   done
+   cd bec_dir && PostProcessCQ
 
 A displacement of 0.01-0.02 bohr is usually suitable; check the
 convergence with the displacement (e.g. compare :math:`\pm 0.02` and

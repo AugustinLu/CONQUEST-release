@@ -154,10 +154,8 @@ contains
     character(len=*), parameter :: sub_name = "process_berry"
 
     call check_serial
-    ! A data file from an earlier run must not survive a failed run; any other
-    ! file at that path is left alone and the job stops
-    call check_berry_output(trim(berry_file))
-    call remove_file(trim(berry_file))
+    ! A data file from an earlier run was removed when the input was read
+    ! (clear_berry_outputs in read_module)
     cell = (/r_super_x, r_super_y, r_super_z/)
     npts = (/nptsx, nptsy, nptsz/)
     dg = (/grid_x, grid_y, grid_z/)
@@ -596,7 +594,8 @@ contains
        do i_l = 0, pao(i_spec)%greatest_angmom
           npao = npao + (2*i_l+1)*pao(i_spec)%angmom(i_l)%n_zeta_in_angmom
        end do
-       if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from the coefficients read "// &
+       if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) &
+            call cq_abort("Berry phase: PAO count differs from the coefficients read "// &
             "(ion files do not match the run) on atom ", i_atom, npao)
        do ib = 1, nocc
           i_band = band_full_to_active(ib)
@@ -686,7 +685,8 @@ contains
           do i_l = 0, pao(i_spec)%greatest_angmom
              npao = npao + (2*i_l+1)*pao(i_spec)%angmom(i_l)%n_zeta_in_angmom
           end do
-          if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) call cq_abort("Berry phase: PAO count differs from the coefficients read "// &
+          if(npao>size(evec_coeff,1) .or. npao/=nsf_species(i_spec)) &
+            call cq_abort("Berry phase: PAO count differs from the coefficients read "// &
                "(ion files do not match the run) on atom ", i_atom, npao)
           if(pass==2) then
              n = tables(i_atom)%npts
@@ -1318,9 +1318,10 @@ contains
        if(line(1:1)=='#') cycle
        key = ' '
        ! A '/' ends a list-directed read early and would leave values unset; a
-       ! repeat count (2*0.25) would pass the field count and shift the values
+       ! repeat count (2*0.25) or an empty field (0,,0) would pass the field
+       ! count and shift or keep values
        if(index(line,'/')>0) call bad("'/' in record: "//trim(line))
-       call no_repeat_count
+       call no_list_syntax
        read(line,*,iostat=ios) key
        if(ios/=0 .or. len_trim(key)==0) call bad("unreadable keyword line: "//trim(line))
        if(fmt_in==0 .and. trim(key)/='BerryFormat') &
@@ -1418,7 +1419,7 @@ contains
              read(lun,'(a)',iostat=ios) line
              if(ios/=0) call bad("truncated Atoms block")
              if(index(line,'/')>0) call bad("'/' in Atoms block")
-             call no_repeat_count
+             call no_list_syntax
              call fields(6)
              read(line,*,iostat=ios) idum, run%species(i), run%zion(i), run%pos(:,i)
              if(ios/=0) call bad("unreadable line in Atoms block")
@@ -1443,7 +1444,7 @@ contains
              read(lun,'(a)',iostat=ios) line
              if(ios/=0) call bad("truncated string list")
              if(index(line,'/')>0) call bad("'/' in string list")
-             call no_repeat_count
+             call no_list_syntax
              call fields(2+run%nspin)
              read(line,*,iostat=ios) run%dir(alpha)%kperp(:,i), run%dir(alpha)%x(i,1:run%nspin)
              if(ios/=0) call bad("unreadable line in string list")
@@ -1488,10 +1489,13 @@ contains
       if(nf/=n) call bad("wrong number of fields in record: "//trim(line))
     end subroutine fields
 
-    ! Stop on a field of the form r*c or r* (list-directed repeat count)
-    subroutine no_repeat_count
+    ! Stop on a comma (an empty field between commas, 0,,0, passes the field
+    ! count and leaves a value unset; the writer uses blanks only) and on a
+    ! field of the form r*c or r* (list-directed repeat count)
+    subroutine no_list_syntax
       integer :: k, nd
       logical :: sep
+      if(index(line,',')>0) call bad("',' in record: "//trim(line))
       nd = 0   ! digits since the start of the field; -1 once it has another character
       do k = 1, len_trim(line)
          sep = line(k:k)==' ' .or. line(k:k)==',' .or. line(k:k)==char(9)
@@ -1505,7 +1509,7 @@ contains
             nd = -1
          end if
       end do
-    end subroutine no_repeat_count
+    end subroutine no_list_syntax
 
     elemental logical function finite(v)
       real(double), intent(in) :: v
@@ -1892,8 +1896,7 @@ contains
     character(len=*), parameter :: sub_name = "process_bec"
 
     call check_serial
-    call remove_file('BEC_extended.xyz')
-    call remove_file('BEC_tensors.json')
+    ! Outputs of an earlier run were removed when the input was read
     call load_runs(runs)
     n = size(runs)
     natoms = runs(1)%natoms
@@ -2242,55 +2245,6 @@ contains
     return
   end function json_string
 
-  ! -----------------------------------------------------------
-  ! Subroutine remove_file
-  ! -----------------------------------------------------------
-  subroutine check_berry_output(filename)
-
-    use input_module, only: io_assign, io_close
-    use GenComms, only: cq_abort
-
-    implicit none
-
-    character(len=*), intent(in) :: filename
-
-    integer :: lun, ios
-    logical :: exists
-    character(len=80) :: first
-
-    inquire(file=filename, exist=exists)
-    if(.not.exists) return
-    first = ' '
-    call io_assign(lun)
-    open(unit=lun, file=filename, status='old', iostat=ios)
-    if(ios==0) read(lun,'(a)',iostat=ios) first
-    call io_close(lun)
-    if(index(first,'# CONQUEST PostProcessCQ Berry-phase polarisation data')/=1) call cq_abort( &
-         "Berry phase: Process.BerryFile names an existing file that is not a Berry-phase data file; "// &
-         "not overwriting "//filename)
-    return
-  end subroutine check_berry_output
-
-  subroutine remove_file(filename)
-
-    use input_module, only: io_assign, io_close
-
-    implicit none
-
-    character(len=*), intent(in) :: filename
-
-    integer :: lun, ios
-    logical :: exists
-
-    inquire(file=filename, exist=exists)
-    if(.not.exists) return
-    call io_assign(lun)
-    open(unit=lun, file=filename, status='old', iostat=ios)
-    if(ios==0) close(unit=lun, status='delete')
-    call io_close(lun)
-    write(*,fmt='(4x,"Removed ",a," from an earlier run")') filename
-    return
-  end subroutine remove_file
 
   subroutine write_json_matrix(lun, z)
 
