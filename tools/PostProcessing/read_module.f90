@@ -37,6 +37,8 @@ contains
 
     ! Load the Conquest_input files
     call load_input
+    ! Remove outputs of an earlier Berry-phase job before anything can fail
+    call clear_berry_outputs
     ! Now scan for parameters
     ! Distance units
     tmp = fdf_string(8,'General.DistanceUnits','bohr')
@@ -149,6 +151,12 @@ contains
        else                                 ! All k-points
           flag_proc_band_str = 4
        end if
+    else if(leqi(job,'pol').or.leqi(job,'ber')) then
+       i_job = 9  ! Berry-phase polarisation of one structure
+    else if(leqi(job,'dpo')) then
+       i_job = 10 ! Polarisation change and mode effective charge
+    else if(leqi(job,'bec')) then
+       i_job = 11 ! Born effective charges by finite differences
     end if
     !
     charge_stub = fdf_string(80,'Process.ChargeStub','chden')
@@ -198,36 +206,11 @@ contains
     ! Energy limits (relative to Ef or absolute)
     E_wf_min = fdf_double('IO.min_wf_E',zero)
     E_wf_max = fdf_double('IO.max_wf_E',zero)
+    if(i_job==9) call read_wf_output_spec ! Bands written out by Conquest
+    if(i_job==9 .or. i_job==10 .or. i_job==11) call read_berry_input
     if(i_job==3 .or. i_job==4 .or. i_job==5 .or. i_job==8) then ! Band-resolved charge or STM
        ! Read in details of bands output from Conquest
-       n_bands_active=fdf_integer('IO.maxnoWF',0)
-       if(n_bands_active>0) then
-          allocate(band_no(n_bands_active))
-          if (fdf_block('WaveFunctionsOut')) then
-             if(1+block_end-block_start<n_bands_active) then
-                write(*,*) "Too few wf no in WaveFunctionsOut: ",1+block_end-block_start,n_bands_active
-                stop
-             end if
-             do i=1,n_bands_active
-                read(unit=input_array(block_start+i-1),fmt=*) band_no(i)
-             end do
-             call fdf_endblock
-          else
-             call cq_abort("You specified bands with IO.maxnoWF but didn't give the WaveFunctionsOut block")
-          end if
-          flag_wf_range = .false.
-       else
-          if(abs(E_wf_max-E_wf_min)>1e-8_double) then
-             flag_wf_range = .true.
-             flag_wf_range_Ef = fdf_boolean('IO.WFRangeRelative',.true.)
-          else
-             E_wf_min = -BIG
-             E_wf_max =  BIG
-             flag_wf_range = .true.
-             flag_wf_range_Ef = fdf_boolean('IO.WFRangeRelative',.true.)
-             write(*,fmt='(2x,"No range specified for bands output; assuming all bands")')
-          end if
-       end if
+       call read_wf_output_spec
        ! Now read details of bands to output from processing
        ! Energy limits
        E_procwf_min = fdf_double('Process.min_wf_E',E_wf_min)
@@ -438,6 +421,166 @@ contains
     return
   end subroutine read_input
 
+  ! Which bands Conquest wrote to Process*WF.dat: a list (IO.maxnoWF and
+  ! WaveFunctionsOut) or an energy window (IO.min_wf_E, IO.max_wf_E)
+  subroutine read_wf_output_spec
+
+    use datatypes
+    use numbers, only: BIG
+    use global_module, only: flag_wf_range_Ef
+    use local, only: n_bands_active, band_no, flag_wf_range, E_wf_min, E_wf_max
+    use input_module
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    integer :: i
+
+    n_bands_active=fdf_integer('IO.maxnoWF',0)
+    if(n_bands_active<0) call cq_abort("IO.maxnoWF must not be negative: ",n_bands_active)
+    if(n_bands_active>0) then
+       allocate(band_no(n_bands_active))
+       if (fdf_block('WaveFunctionsOut')) then
+          if(1+block_end-block_start<n_bands_active) then
+             call cq_abort("Too few wf no in WaveFunctionsOut: ",1+block_end-block_start,n_bands_active)
+          end if
+          do i=1,n_bands_active
+             read(unit=input_array(block_start+i-1),fmt=*) band_no(i)
+          end do
+          call fdf_endblock
+       else
+          call cq_abort("You specified bands with IO.maxnoWF but didn't give the WaveFunctionsOut block")
+       end if
+       flag_wf_range = .false.
+    else
+       if(abs(E_wf_max-E_wf_min)>1e-8_double) then
+          flag_wf_range = .true.
+          flag_wf_range_Ef = fdf_boolean('IO.WFRangeRelative',.true.)
+       else
+          E_wf_min = -BIG
+          E_wf_max =  BIG
+          flag_wf_range = .true.
+          flag_wf_range_Ef = fdf_boolean('IO.WFRangeRelative',.true.)
+          write(*,fmt='(2x,"No range specified for bands output; assuming all bands")')
+       end if
+    end if
+    return
+  end subroutine read_wf_output_spec
+
+  ! Input for the Berry-phase jobs (pol, dpo, bec)
+  subroutine read_berry_input
+
+    use datatypes
+    use numbers
+    use local, only: berry_mp, berry_mp_shift, berry_direction, berry_nocc_in, berry_net_charge, &
+         berry_file, berry_n_runs, berry_runs, bec_disp_tol, flag_bec_asr, i_job, berry_table_mb, berry_max_mem_mb, berry_overlap, &
+         flag_berry_check_matrices
+    use input_module
+    use dimens, only: r_super_x, r_super_y, r_super_z
+    use io_module, only: cell_nonortho
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    logical :: mp_mesh, flag_gamma
+    real(double) :: dk
+    integer :: i, j, n
+    character(len=256) :: run_line
+    character(len=10) :: basis_string
+
+    berry_file = fdf_string(80,'Process.BerryFile','BerryPolarisation.dat')
+    if(i_job==9) then
+       ! The coefficients must be on the PAOs.  PostProcessCQ sets the number of
+       ! support functions to the PAO count itself, so the basis is checked here.
+       basis_string = fdf_string(10,'Basis.BasisSet','PAOs')
+       if(leqi(basis_string,'blips')) call cq_abort("Berry phase: Basis.BasisSet blips is not supported "// &
+            "(the wavefunction coefficients are on the blip support functions, not on the PAOs)")
+       if(fdf_boolean('Basis.MultisiteSF',.false.)) call cq_abort("Berry phase: multi-site support "// &
+            "functions (Basis.MultisiteSF T) have not been tested with the Berry-phase jobs")
+       ! Only the diagonal of the cell is read: a skewed cell would be wrong silently
+       if(cell_nonortho>1.0e-8_double) call cq_abort("Berry phase: the cell is not orthorhombic "// &
+            "(off-diagonal cell components, or PDB angles /= 90); this version supports orthorhombic "// &
+            "cells only (general cells: branch berry-phase-general-cells)")
+       ! The k-point mesh, rebuilt exactly as in Conquest (initial_read_module)
+       mp_mesh = fdf_boolean('Diag.MPMesh',.false.)
+       if(.not.mp_mesh) call cq_abort("Berry phase needs a Monkhorst-Pack mesh (Diag.MPMesh T)")
+       flag_gamma = fdf_boolean('Diag.GammaCentred',.false.)
+       dk = fdf_double('Diag.dk',zero)
+       if(dk>zero) then
+          berry_mp(1) = ceiling(two*pi/(dk*r_super_x))
+          berry_mp(2) = ceiling(two*pi/(dk*r_super_y))
+          berry_mp(3) = ceiling(two*pi/(dk*r_super_z))
+       else
+          berry_mp(1) = fdf_integer('Diag.MPMeshX',1)
+          berry_mp(2) = fdf_integer('Diag.MPMeshY',1)
+          berry_mp(3) = fdf_integer('Diag.MPMeshZ',1)
+       end if
+       if(any(berry_mp<1)) call cq_abort("Berry phase: k-point mesh must be positive")
+       if(flag_gamma) then
+          berry_mp_shift = zero
+          do i = 1, 3
+             if(modulo(berry_mp(i),2)==0) berry_mp_shift(i) = half/real(berry_mp(i),double)
+          end do
+       else
+          berry_mp_shift(1) = fdf_double('Diag.MPShiftX',zero)
+          berry_mp_shift(2) = fdf_double('Diag.MPShiftY',zero)
+          berry_mp_shift(3) = fdf_double('Diag.MPShiftZ',zero)
+          do i = 1, 3
+             if(berry_mp_shift(i)>=one) berry_mp_shift(i) = berry_mp_shift(i) - one
+          end do
+       end if
+       berry_direction = fdf_integer('Process.BerryDirection',0)
+       if(berry_direction<0 .or. berry_direction>3) &
+            call cq_abort("Process.BerryDirection must be 0 (all), 1, 2 or 3: ",berry_direction)
+       berry_nocc_in(1) = fdf_integer('Process.BerryNumOccupied',0)
+       berry_nocc_in(2) = fdf_integer('Process.BerryNumOccupiedDown',berry_nocc_in(1))
+       berry_net_charge = fdf_double('General.NetCharge',zero)
+       berry_table_mb = fdf_double('Process.BerryTableMB',4000.0_double)
+       berry_max_mem_mb = fdf_double('Process.BerryMaxMemoryMB',0.0_double)
+       berry_overlap = fdf_string(8,'Process.BerryOverlap','grid')
+       flag_berry_check_matrices = fdf_boolean('Process.BerryCheckMatrices',.false.)
+       if(leqi(berry_overlap,'grid')) then
+          berry_overlap = 'grid'
+       else if(leqi(berry_overlap,'matrix')) then
+          berry_overlap = 'matrix'
+       else if(leqi(berry_overlap,'expand')) then
+          berry_overlap = 'expand'
+       else if(leqi(berry_overlap,'analytic')) then
+          berry_overlap = 'analytic'
+       else
+          call cq_abort("Process.BerryOverlap must be grid, matrix, expand or analytic: "//trim(berry_overlap))
+       end if
+    else
+       ! Directories holding the data files, one per line (first = reference)
+       if(fdf_block('Process.PolarisationRuns')) then
+          n = 0
+          do i = block_start, block_end
+             run_line = adjustl(input_array(i))
+             if(len_trim(run_line)==0 .or. run_line(1:1)=='#') cycle
+             n = n + 1
+          end do
+          berry_n_runs = n
+          allocate(berry_runs(n))
+          n = 0
+          do i = block_start, block_end
+             run_line = adjustl(input_array(i))
+             if(len_trim(run_line)==0 .or. run_line(1:1)=='#') cycle
+             n = n + 1
+             j = scan(trim(run_line),' '//achar(9))
+             if(j>0) run_line = run_line(1:j-1)
+             berry_runs(n) = trim(run_line)
+          end do
+          call fdf_endblock
+       else
+          call cq_abort("Process.Job dpo/bec needs the block Process.PolarisationRuns (one directory per line)")
+       end if
+       bec_disp_tol = fdf_double('Process.BECDispTolerance',1.0e-5_double)
+       if(.not.(bec_disp_tol>zero)) call cq_abort("Process.BECDispTolerance must be positive")
+       flag_bec_asr = fdf_boolean('Process.BECApplyASR',.false.)
+    end if
+    return
+  end subroutine read_berry_input
+
   ! We read in the block positions
   subroutine read_block_input
 
@@ -448,17 +591,19 @@ contains
          stm_y_min, stm_y_max, nxmin, nymin, nzmin, gpv
     use dimens, ONLY: r_super_x, r_super_y, r_super_z, volume
     use block_module, only: n_pts_in_block, in_block_x,in_block_y,in_block_z
+    use GenComms, only: cq_abort
     !use units, ONLY: BohrToAng
 
     implicit none
 
-    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group
+    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group, ios
     real(double) :: BohrToAng
 
     BohrToAng = 1.0_double
 
     write(*,fmt='(2x,"Opening block file: ",a)') block_file
-    open(unit=17,file=block_file)
+    open(unit=17,file=block_file,status='old',iostat=ios)
+    if(ios/=0) call cq_abort("Cannot open the block file "//trim(block_file))
     ! Numbers of blocks in x/y/z
     read(17,*) nblockx,nblocky,nblockz
     write(*,fmt='(4x,"Blocks in x, y, z: ",3i5)') nblockx,nblocky,nblockz
@@ -519,13 +664,15 @@ contains
 
     use datatypes
     use local, ONLY: nprocs
+    use GenComms, only: cq_abort
 
     implicit none
 
-    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group, nblockx,nblocky,nblockz
+    integer :: proc, idum, idum2, iblock, blocks_on_proc, ind_group, nblockx,nblocky,nblockz, ios
 
     write(*,fmt='(2x,"Opening block file: ",a)') block_file
-    open(unit=17,file=block_file)
+    open(unit=17,file=block_file,status='old',iostat=ios)
+    if(ios/=0) call cq_abort("Cannot open the block file "//trim(block_file))
     ! Numbers of blocks in x/y/z
     read(17,*) nblockx,nblocky,nblockz
     read(17,*) nprocs
@@ -544,18 +691,20 @@ contains
          band_full_to_active, i_job
     use units, ONLY: HaToeV
     use global_module, only: flag_wf_range_Ef, nspin
+    use GenComms, only: cq_abort
 
     implicit none
 
     ! Local variables
-    integer :: idum, n_evals,i_kp,i_eval, i, i_spin, i_low, i_high
+    integer :: idum, n_evals,i_kp,i_eval, i, i_spin, i_low, i_high, ios
     real(double), dimension(2) :: Emin, Emax
     real(double) :: eval, Eband
     integer, dimension(:), allocatable :: active_bands
     real(double), dimension(:,:),allocatable :: tmp_evals ! Read and store
     character(len=80) :: str, str2
 
-    open(unit=17,file='eigenvalues.dat')
+    open(unit=17,file='eigenvalues.dat',status='old',iostat=ios)
+    if(ios/=0) call cq_abort("Cannot open eigenvalues.dat")
     read(17,*) str,n_evals,str2,idum
     n_bands_total = n_evals
     if(i_job==7 .and. n_bands_active==0) then
@@ -618,10 +767,16 @@ contains
           end do
        end do
        if(flag_wf_range) then
+          if(i_job==9 .and. i_high<i_low) call cq_abort("No eigenvalue in the window of bands written "// &
+               "out (IO.min_wf_E, IO.max_wf_E)")
           write(*,fmt='(2x,"Bands ",I5," to ",I5," were written out by CONQUEST")') i_low, i_high
           n_bands_active = i_high - i_low + 1
        else
           do i_eval=1,n_bands_active
+             if(band_no(i_eval)<1 .or. band_no(i_eval)>n_evals) call cq_abort("Band number in "// &
+                  "WaveFunctionsOut outside 1..number of eigenvalues: ", band_no(i_eval), n_evals)
+             if(count(band_no(1:n_bands_active)==band_no(i_eval))>1) call cq_abort("Band number "// &
+                  "repeated in WaveFunctionsOut: ", band_no(i_eval))
              band_active_kp(band_no(i_eval),:,i_spin) = 1
              band_active_all(band_no(i_eval),i_spin) = 1
              band_full_to_active(band_no(i_eval)) = i_eval
@@ -640,30 +795,52 @@ contains
     !n_bands_active = sum(band_active_all)
   end subroutine read_eigenvalues
 
-  ! Here we will read ALL the bands written out by Conquest (n_bands_active)
-  subroutine read_psi_coeffs(stub)
+  ! Here we will read ALL the bands written out by Conquest (n_bands_active).
+  ! Atom indices from the files are range-checked.  With check (Berry phase)
+  ! the eigenvalue stored with each band must match eigenvalues.dat (so that
+  ! coefficients from another run or structure are refused), every atom must
+  ! appear exactly once per band, k-point and spin, and the coefficient array
+  ! is checked against Process.BerryMaxMemoryMB before it is allocated.
+  subroutine read_psi_coeffs(stub, check)
 
     use datatypes
     use numbers
     use species_module, ONLY: nsf_species
     use global_module, ONLY: ni_in_cell, species_glob, nspin
-    use local, ONLY: nkp, nprocs, n_bands_active, band_active_kp, eigenvalues, evec_coeff, n_bands_active, band_no
+    use local, ONLY: nkp, nprocs, n_bands_active, band_active_kp, eigenvalues, evec_coeff, n_bands_active, band_no, &
+         berry_max_mem_mb
     use io_module, ONLY: flag_MatrixFile_BinaryFormat
+    use GenComms, ONLY: cq_abort
 
     implicit none
 
     ! Passed variables
     character(len=*) :: stub
+    logical, optional :: check
 
     ! Local variables
-    integer :: i_sf, i_proc, i_kp, i, i_band, i_prim, n_prim, i_glob, i_atom, i_spin
-    real(double) :: eval
+    integer :: i_sf, i_proc, i_kp, i, i_band, i_prim, n_prim, i_glob, i_atom, i_spin, stat, ios
+    real(double) :: eval, mb
+    real(double), parameter :: eval_tol = 1.0e-8_double   ! eigenvalues.dat holds 1e-10 Ha
     complex(double_cplx) :: coeff
     character(len=80) :: filename, str
+    logical :: chk
+    logical, allocatable, dimension(:,:,:,:) :: seen
 
+    chk = .false.
+    if(present(check)) chk = check
     ! Allocate space
-    allocate(evec_coeff(maxval(nsf_species), ni_in_cell, n_bands_active, nkp, nspin))
+    mb = 16.0_double*real(maxval(nsf_species),double)*real(ni_in_cell,double)*real(n_bands_active,double)* &
+         real(nkp,double)*real(nspin,double)/1.0e6_double
+    if(chk .and. berry_max_mem_mb>zero .and. mb>berry_max_mem_mb) call cq_abort("Wavefunction "// &
+         "coefficients (MB) exceed Process.BerryMaxMemoryMB ", mb, berry_max_mem_mb)
+    allocate(evec_coeff(maxval(nsf_species), ni_in_cell, n_bands_active, nkp, nspin), STAT=stat)
+    if(stat/=0) call cq_abort("Cannot allocate the wavefunction coefficients (MB) ", mb)
     evec_coeff = zero
+    if(chk) then
+       allocate(seen(ni_in_cell, n_bands_active, nkp, nspin))
+       seen = .false.
+    end if
     if(flag_MatrixFile_BinaryFormat) then
        ! Read coefficients
        do i_spin = 1, nspin
@@ -673,15 +850,30 @@ contains
              else
                 write(filename,'(a,I0.7,"WF",I0.1,".dat")') trim(stub),i_proc, i_spin
              end if
-             open(unit=17,file=filename,form='unformatted')
+             open(unit=17,file=filename,form='unformatted',status='old',iostat=ios)
+             if(ios/=0) call cq_abort("Cannot open the wavefunction file "//trim(filename))
              do i_kp = 1, nkp
                 read(17) n_prim ! Number of atoms on process
                 do i_band = 1, n_bands_active
                    if(band_active_kp(band_no(i_band), i_kp, i_spin) == 1) then
                       read(17) i, eval
+                      if(i/=band_no(i_band)) call cq_abort("Wavefunction file does not match the "// &
+                           "bands expected from WaveFunctionsOut/IO.maxnoWF: file, expected ", i, band_no(i_band))
+                      if(chk) then
+                         if(abs(eval-eigenvalues(i,i_kp,i_spin))>eval_tol) call cq_abort("Wavefunction "// &
+                              "file "//trim(filename)//" does not belong to this run: its eigenvalue differs "// &
+                              "from eigenvalues.dat (Ha) ", eval, eigenvalues(i,i_kp,i_spin))
+                      end if
                       ! Loop over primary atoms
                       do i_prim = 1, n_prim
                          read(17) i_atom ! Global number of atom
+                         if(i_atom<1 .or. i_atom>ni_in_cell) call cq_abort("Atom index out of range in "// &
+                              trim(filename)//": ", i_atom, ni_in_cell)
+                         if(chk) then
+                            if(seen(i_atom,i_band,i_kp,i_spin)) call cq_abort("Wavefunction files: "// &
+                                 "atom repeated (atom, k-point) ", i_atom, i_kp)
+                            seen(i_atom,i_band,i_kp,i_spin) = .true.
+                         end if
                          ! Loop over SFs
                          do i_sf = 1, nsf_species(species_glob(i_atom))
                             read(17) evec_coeff(i_sf, i_atom, i_band, i_kp, i_spin)
@@ -702,15 +894,30 @@ contains
              else
                 write(filename,'(a,I0.7,"WF",I0.1,".dat")') trim(stub),i_proc, i_spin
              end if
-             open(unit=17,file=filename)
+             open(unit=17,file=filename,status='old',iostat=ios)
+             if(ios/=0) call cq_abort("Cannot open the wavefunction file "//trim(filename))
              do i_kp = 1, nkp
                 read(17,*) n_prim ! Number of atoms on process
                 do i_band = 1, n_bands_active
                    if(band_active_kp(band_no(i_band), i_kp, i_spin) == 1) then
                       read(17,*) i, eval
+                      if(i/=band_no(i_band)) call cq_abort("Wavefunction file does not match the "// &
+                           "bands expected from WaveFunctionsOut/IO.maxnoWF: file, expected ", i, band_no(i_band))
+                      if(chk) then
+                         if(abs(eval-eigenvalues(i,i_kp,i_spin))>eval_tol) call cq_abort("Wavefunction "// &
+                              "file "//trim(filename)//" does not belong to this run: its eigenvalue differs "// &
+                              "from eigenvalues.dat (Ha) ", eval, eigenvalues(i,i_kp,i_spin))
+                      end if
                       ! Loop over primary atoms
                       do i_prim = 1, n_prim
                          read(17,*) i_atom ! Global number of atom
+                         if(i_atom<1 .or. i_atom>ni_in_cell) call cq_abort("Atom index out of range in "// &
+                              trim(filename)//": ", i_atom, ni_in_cell)
+                         if(chk) then
+                            if(seen(i_atom,i_band,i_kp,i_spin)) call cq_abort("Wavefunction files: "// &
+                                 "atom repeated (atom, k-point) ", i_atom, i_kp)
+                            seen(i_atom,i_band,i_kp,i_spin) = .true.
+                         end if
                          ! Loop over SFs
                          do i_sf = 1, nsf_species(species_glob(i_atom))
                             read(17,*) evec_coeff(i_sf, i_atom, i_band, i_kp, i_spin)
@@ -723,6 +930,19 @@ contains
           end do! nprocs processes
        end do ! i_spin = nspin
     end if ! Binary format
+    if(chk) then
+       ! Every atom once for every band read (bands inactive at a k-point stay 0)
+       do i_spin = 1, nspin
+          do i_kp = 1, nkp
+             do i_band = 1, n_bands_active
+                if(band_active_kp(band_no(i_band), i_kp, i_spin) /= 1) cycle
+                if(.not.all(seen(:,i_band,i_kp,i_spin))) call cq_abort("Wavefunction files: an atom is "// &
+                     "missing for band, k-point ", band_no(i_band), i_kp)
+             end do
+          end do
+       end do
+       deallocate(seen)
+    end if
   end subroutine read_psi_coeffs
 
   subroutine allocate_species_vars
@@ -765,5 +985,77 @@ contains
     if(stat/=0) call cq_abort("Error allocating species_file in allocate_species_vars: ",            n_species,stat)
     return
   end subroutine allocate_species_vars
+
+  ! Outputs of an earlier Berry-phase job must not survive a failed run, so they
+  ! are removed as soon as the job is known, before anything else can fail:
+  ! pol: Process.BerryFile (only if it is a Berry-phase data file; any other
+  ! file at that path stops the job); bec: BEC_extended.xyz and BEC_tensors.json
+  subroutine clear_berry_outputs
+
+    use input_module, only: fdf_string, leqi
+
+    implicit none
+
+    character(len=3) :: job
+    character(len=80) :: filename
+
+    job = fdf_string(3,'Process.Job','pos')
+    if(leqi(job,'pol')) then
+       filename = fdf_string(80,'Process.BerryFile','BerryPolarisation.dat')
+       call check_berry_output(trim(filename))
+       call remove_file(trim(filename))
+    else if(leqi(job,'bec')) then
+       call remove_file('BEC_extended.xyz')
+       call remove_file('BEC_tensors.json')
+    end if
+    return
+  end subroutine clear_berry_outputs
+
+  subroutine check_berry_output(filename)
+
+    use input_module, only: io_assign, io_close
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    character(len=*), intent(in) :: filename
+
+    integer :: lun, ios
+    logical :: exists
+    character(len=80) :: first
+
+    inquire(file=filename, exist=exists)
+    if(.not.exists) return
+    first = ' '
+    call io_assign(lun)
+    open(unit=lun, file=filename, status='old', iostat=ios)
+    if(ios==0) read(lun,'(a)',iostat=ios) first
+    call io_close(lun)
+    if(index(first,'# CONQUEST PostProcessCQ Berry-phase polarisation data')/=1) call cq_abort( &
+         "Berry phase: Process.BerryFile names an existing file that is not a Berry-phase data file; "// &
+         "not overwriting "//filename)
+    return
+  end subroutine check_berry_output
+
+  subroutine remove_file(filename)
+
+    use input_module, only: io_assign, io_close
+
+    implicit none
+
+    character(len=*), intent(in) :: filename
+
+    integer :: lun, ios
+    logical :: exists
+
+    inquire(file=filename, exist=exists)
+    if(.not.exists) return
+    call io_assign(lun)
+    open(unit=lun, file=filename, status='old', iostat=ios)
+    if(ios==0) close(unit=lun, status='delete')
+    call io_close(lun)
+    write(*,fmt='(4x,"Removed ",a," from an earlier run")') filename
+    return
+  end subroutine remove_file
 
 end module read

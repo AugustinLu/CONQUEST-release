@@ -20,8 +20,9 @@ There are a number of different analyses which can be performed:
 coordinate conversion (to formats which can be plotted); conversion of
 total charge density to CUBE file format; production of band-resolved
 (optionally k-point resolved) densities in CUBE file format; simple
-Tersoff-Hamann STM simulation; and calculation of densities of states,
-including projected DOS.  You should ensure that all the files
+Tersoff-Hamann STM simulation; calculation of densities of states,
+including projected DOS; and Berry-phase polarisation, mode effective
+charges and Born effective charges (:ref:`pp_berry`).  You should ensure that all the files
 produced during the CONQUEST run are available for the post-processing
 (including ``eigenvalues.dat``, ``chden.NNN``, ``make_blk.dat`` or
 ``hilbert_make_blk.dat`` and ``ProcessNNNNNNNWF.dat`` and
@@ -457,6 +458,325 @@ value ``n`` for index, ``x``, ``y`` or ``z`` for a single direction in k-space,
 or ``a`` to give all k-point coordinates) will allow you to control this.  Limits
 on the energies to select the bands produced can be set
 with ``Process.min_DOS_E`` and ``Process.max_DOS_E``.
+
+Go to :ref:`top <post-proc>`.
+
+.. _pp_berry:
+
+Berry-phase polarisation and Born effective charges
++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+``PostProcessCQ`` can calculate the macroscopic polarisation of an
+insulator from the Berry phase of the occupied Bloch states on strings
+of k-points (the method of King-Smith and Vanderbilt
+:cite:`pp-KingSmith:1993aa`), and from several such calculations the
+change of polarisation between structures, the mode effective charge of
+a distortion and the Born effective charge (BEC) tensors.  Unlike the
+Resta approach in CONQUEST itself (see :ref:`es_pol`), which needs a
+large cell and :math:`\Gamma`-point sampling, this works with the
+primitive cell and a Monkhorst-Pack mesh.
+
+The polarisation is :math:`\mathbf{P} = \mathbf{P}_{ion} + \mathbf{P}_{el}`
+with :math:`\mathbf{P}_{ion} = \frac{e}{\Omega}\sum_\kappa Z_\kappa \mathbf{r}_\kappa`
+and, along each cell vector :math:`\mathbf{a}_\alpha`,
+
+.. math::
+   P_{el,\alpha} = -\frac{f e}{\Omega} \frac{\bar{\phi}_\alpha}{2\pi} a_\alpha, \qquad
+   \phi_\alpha(\mathbf{k}_\perp) = -\mathrm{Im}\ln \prod_{j=0}^{J-1}
+   \det \langle u_{m\mathbf{k}_j} \vert u_{n\mathbf{k}_{j+1}} \rangle
+
+where :math:`f` is 2 without spin polarisation (1 per spin channel
+otherwise), the product runs over the :math:`J` k-points of a string
+along :math:`\mathbf{b}_\alpha`, and :math:`\bar{\phi}_\alpha` is the
+average over the strings.  Before averaging, the string phases (each known
+modulo :math:`2\pi`) are put on one branch by following neighbouring
+strings across the :math:`\mathbf{k}_\perp` mesh; if neighbouring
+strings, including the periodic neighbours, still differ by half a turn
+no common branch exists and the polarisation along that direction is
+reported as undetermined.  A large change between neighbouring strings
+(more than a quarter turn) gives a warning: increase the mesh normal to
+the direction.  The overlaps are calculated on the real-space
+integration grid from the wavefunction coefficients written by CONQUEST.
+The polarisation is defined only modulo the quantum
+:math:`e\mathbf{a}_\alpha/\Omega`, and only *differences* between
+structures with the same cell are physical.
+
+**Limitations:** orthorhombic cells (a cell with off-diagonal components,
+or PDB angles other than 90 degrees, is rejected); insulators; primitive
+PAO basis sets: the job stops for ``Basis.BasisSet blips`` (the
+coefficients are not on the PAOs) and for ``Basis.MultisiteSF T``
+(CONQUEST writes MSSF wavefunctions in the PAO basis, but this has not
+been tested); collinear spin with at least one occupied band in each
+spin channel (a fully polarised insulator with an empty channel is not
+supported).  **Not yet
+tested:** spin-polarised calculations and meshes that are not
+Gamma-centred; all
+validation so far used primitive PAOs, no spin and ``Diag.GammaCentred T``.  The
+method needs a gapped, fully occupied manifold: ``PostProcessCQ`` checks
+only that the same number of bands lies below the Fermi level at every
+k-point and that the electron count matches, and warns for a small gap.
+It does not check that the SCF occupations were integer, so use a gap
+that is large compared with the smearing.  ``PostProcessCQ`` runs these
+jobs serially and stops if started on more than one MPI process: start
+one process per structure.  It does not check that the SCF converged:
+check ``Conquest_out`` of every run, in particular in a finite-difference
+campaign, where one unconverged run spoils a whole column.
+
+**The CONQUEST run** must be a static diagonalisation on a
+Monkhorst-Pack mesh (``Diag.MPMesh T``) that writes the coefficients of
+all occupied bands.  Use the list form of the wavefunction output, with
+``N_occ`` the number of occupied bands (half the number of valence
+electrons without spin):
+
+::
+
+   AtomMove.TypeOfRun static
+   DM.SolutionMethod diagon
+   Diag.MPMesh T
+   Diag.GammaCentred T
+   Diag.MPMeshX 4
+   Diag.MPMeshY 4
+   Diag.MPMeshZ 4
+   IO.outputWF T
+   IO.maxnoWF N_occ
+   %block WaveFunctionsOut
+   1
+   2
+   ...
+   N_occ
+   %endblock
+
+Converge the SCF tightly (e.g. ``minE.SCTolerance 1e-8``); the
+polarisation converges with the number of k-points along each string,
+which should be checked.  The mesh may be reduced by time reversal (as
+CONQUEST does): the missing points are reconstructed.
+
+Polarisation of one structure
+-----------------------------
+
+Set ``Process.Job pol`` and run ``PostProcessCQ`` in the directory of
+the CONQUEST run (it needs ``Conquest_input``, the coordinates, the ion
+files, ``eigenvalues.dat``, ``hilbert_make_blk.dat`` or
+``raster_make_blk.dat`` and ``ProcessNNNNNNNWF.dat``).  For each
+direction it prints the phase of every string, the electronic, ionic and
+total polarisation (in e/bohr\ :sup:`2`, C/m\ :sup:`2` and
+:math:`\mu`\ C/cm\ :sup:`2`), the quantum, and the total reduced modulo
+the quantum.  The string phases are written to ``BerryPolarisation.dat``
+for the jobs below.
+
+::
+
+   Process.BerryDirection int (default: 0, all three; 1, 2 or 3 for x, y or z)
+   Process.BerryNumOccupied int (default: 0, count bands below Ef; if set, it is used even when the count changes with k)
+   Process.BerryNumOccupiedDown int (default: Process.BerryNumOccupied)
+   Process.BerryFile string (default: BerryPolarisation.dat)
+   Process.BerryTableMB real (default: 4000; largest memory for storing PAOs on the grid)
+   Process.BerryMaxMemoryMB real (default: 0, no check; stop if the estimated memory is larger)
+   Process.BerryOverlap string (default: grid; or matrix, expand, analytic)
+   Process.BerryCheckMatrices boolean (default: F; analytic: compare S and X with grid integrals)
+
+``Process.BerryOverlap`` chooses how the overlaps between neighbouring
+k-points are calculated.  ``grid`` builds the occupied wavefunctions on
+the integration grid.  ``matrix`` and ``expand`` work in the PAO basis:
+two-centre matrices between the PAOs of every pair of atoms (and lattice
+image) are integrated once on the grid, and each overlap is then
+:math:`M = C_{\mathbf{k}}^\dagger A\, C_{\mathbf{k}+\Delta\mathbf{k}}`
+with small matrices only.  ``matrix`` uses
+:math:`\langle\phi_\nu|e^{-i\Delta\mathbf{k}\cdot(\mathbf{r}-\mathbf{R}_m)}|\phi_\mu\rangle`
+(:math:`\mathbf{R}_m` the midpoint of the two orbitals) and gives the
+same phases as ``grid``; ``expand`` uses its first-order expansion with
+the overlap and position matrices, Eq. (85) of Soler et al., J. Phys.:
+Condens. Matter 14, 2745 (2002), whose error decreases as the strings
+are sampled more finely.  Both need the PAO tables to fit in
+``Process.BerryTableMB``.  ``analytic`` is ``expand`` with the overlap
+and position matrices calculated as two-centre integrals (Fourier-Bessel
+transforms of the PAOs and real-harmonic coupling coefficients), without
+the real-space integration of the matrices and without the PAO tables
+(the block file is still read); the wavefunction coefficients still come
+from the CONQUEST run on its grid.  Its k grid (0.05/bohr) is refined
+when pair distances exceed 20 bohr (PAO cutoffs above 10 bohr); it has
+been checked against the grid only for cutoffs up to 8.1 bohr.  The matrices
+are stored as one block per pair of atoms and lattice image in range.
+The route is recorded in ``BerryPolarisation.dat`` (data file format 3,
+where it is required; format 1 files are still read, format 2 belongs to
+the general-cell branch and is refused), and ``dpo`` and ``bec`` refuse
+to combine different routes; format 1 files without a route give a
+warning.  In a BaTiO\ :sub:`3` test the error of the expansion fell
+about as the inverse square of the points per string (0.009 e at 8,
+0.002 e at 16 points).  With the expansion ``|det M|`` is closer to 1
+than with ``grid`` or ``matrix`` (it can exceed 1) and is not a measure
+of mesh quality, so the small-overlap warning is given for ``grid`` and
+``matrix`` only.  These options are experimental: serial, orthorhombic
+cells, primitive PAOs, tested on one
+system with angular momenta up to 2 and without spin.
+
+The memory estimate is printed before the calculation and checked
+against ``Process.BerryMaxMemoryMB`` at each large allocation:
+
+* all routes: the coefficients read;
+* ``grid``: four arrays of the occupied wavefunctions on the grid (16
+  bytes per band and grid point each), which grow as the number of bands
+  times the number of grid points, so large cells need a lot of memory;
+* ``grid``, ``matrix``, ``expand`` and a ``Process.BerryCheckMatrices``
+  check: the PAO tables at their actual size, built only if they fit in
+  ``Process.BerryTableMB`` and in what ``Process.BerryMaxMemoryMB`` leaves
+  (otherwise ``grid`` evaluates the PAOs for each k-point, and ``matrix``
+  and ``expand`` stop);
+* ``matrix``, ``expand``, ``analytic``: the pair blocks, a pair lookup
+  (atoms squared times lattice images), a dense link matrix (basis size
+  squared) and coefficient work arrays;
+* ``analytic``: the radial tables of the two-centre integrals (32 MB for
+  BaTiO\ :sub:`3` with DZP; they grow as the square of the number of
+  radial functions).
+
+A data file left by an earlier run is deleted as soon as the input is
+loaded, before anything else that can fail (``bec`` likewise deletes
+``BEC_extended.xyz`` and ``BEC_tensors.json``); if ``Process.BerryFile``
+names an existing file that is not a Berry-phase data file, the job
+stops instead.  Data-file records are separated by spaces only: ``/``,
+``*`` and ``,`` are refused.  The wavefunction files must belong to
+the run: the eigenvalue stored with each band must match
+``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
+and k-point; otherwise the job stops, as it does when an input file is
+missing or no band lies in the window written out.  Fatal input errors
+give a non-zero exit status.
+
+Polarisation change and mode effective charge
+---------------------------------------------
+
+With ``Process.Job dpo``, ``PostProcessCQ`` reads the data files of the
+structures listed (one directory per line, the reference first) in the
+block ``Process.PolarisationRuns`` and accumulates the change of
+polarisation from each structure to the next, taking the change of each
+string's phase on the branch nearest zero.  For a large distortion,
+list intermediate structures (e.g. :math:`\lambda = 0, 0.25, \ldots, 1`)
+so that each step stays well inside half a quantum; a warning is given
+when it does not.  The warning cannot catch every wrong branch: a change
+close to a whole turn wraps to a small one, so small steps along an
+insulating path are a precondition, not something the code can prove.
+All structures must have the same cell, atoms, species and ionic
+charges, spin treatment, k-point mesh, mesh shift and overlap route;
+otherwise the job stops.  The species are also checked against the
+``Conquest_input`` and ion files of the directory where ``dpo`` or
+``bec`` runs, which give the labels in the output: the ionic charges
+must match, and the labels too where the data files record them
+(``SpeciesLabels``, written from 2026-12-01).  The ionic part uses minimum-image displacements.  From
+the total change :math:`\Delta\mathbf{P}` and displacement
+:math:`\Delta\mathbf{u}` the mode effective charge is
+
+.. math::
+   Z^*_{mode,\alpha} = \frac{\Omega}{e}\frac{\Delta P_\alpha}{\vert\Delta\mathbf{u}\vert}, \qquad
+   \vert\Delta\mathbf{u}\vert = \Big(\sum_\kappa \vert \Delta\mathbf{u}_\kappa\vert^2\Big)^{1/2}
+
+in units of e.  Components along directions without Berry-phase data are
+printed as ``n/a``, and the norm is then that of the known components
+only.  This is the finite-difference response of the chosen distortion,
+normalised by its length; it equals the projection of the Born effective
+charges onto the distortion only in the linear limit, and it is not a
+mass-weighted phonon mode charge.  One collective distortion gives three
+numbers and cannot determine the Born effective charges of the
+individual atoms.
+
+::
+
+   %block Process.PolarisationRuns
+   ref
+   lambda_0.5
+   lambda_1.0
+   %endblock
+
+Born effective charges
+----------------------
+
+With ``Process.Job bec``, the runs listed in
+``Process.PolarisationRuns`` (the undisplaced reference first) must each
+displace one Cartesian coordinate of one atom; the atom and direction
+are found from the coordinates.  For each atom and direction the slope
+:math:`\partial P_\alpha/\partial u_{\kappa\beta}` is the least-squares
+fit through the origin, which is the central difference for a
+:math:`\pm\delta` pair of equal size, and
+
+.. math::
+   Z^*_{\kappa,\alpha\beta} = \frac{\Omega}{e}\frac{\partial P_\alpha}{\partial u_{\kappa\beta}}
+
+includes the ionic charge.  Runs that move more than one coordinate are
+rejected with an explanation.  The method of each column is reported as
+``C`` (central: displacements with :math:`\sum\delta^3 = 0`, e.g. equal
+:math:`\pm\delta`, so that the quadratic response cancels), ``A``
+(both signs but asymmetric: first-order accurate), ``F`` (one-sided) or
+``-`` (not displaced).  When every atom has been displaced along
+x, y and z, the acoustic sum rule :math:`\sum_\kappa Z^*_\kappa` is
+reported, and the tensors are written to ``BEC_tensors.json`` (raw and
+ASR-corrected, :math:`Z^* - \frac{1}{N}\sum_\kappa Z^*_\kappa`) and
+``BEC_extended.xyz`` (extended XYZ with ``born_effective_charges:R:9`` in
+row-major order, rows = polarisation, columns = displacement, as used
+for SevenNet-Polar training data).  A one-sided set (``F``) also counts
+as complete.  If some columns are missing, ``BEC_tensors.json`` has
+``"complete": false``, the missing columns are zeros with method ``-``
+(not calculated, not zero charges), and no XYZ file is written; output
+files from an earlier ``bec`` run in the directory are deleted at the
+start, so a failed or incomplete run never leaves an old XYZ file.  For
+a charged cell (ionic charge different from the number of electrons) the
+ASR does not apply and no ASR-corrected tensors are written; the same
+holds when the number of electrons is unknown (data files from early
+versions without ``NOcc``).  The header of ``BEC_extended.xyz`` states
+``bec_finite_difference=central`` when every column is a central
+difference and ``mixed`` otherwise (the method per column is in
+``BEC_tensors.json``).
+
+The results depend on the k-point sampling, and the SCF density and the
+Berry phase converge differently.  In a test for Z*_zz of Ti in cubic
+BaTiO\ :sub:`3` (LDA), the density from an 8x8x8 SCF reproduced the SCF
+on each Berry-phase mesh to 2e-4 e, while that from a 4x4x4 SCF was 0.03 e
+off; at the 8x8x8 density Z* was 7.518, 7.562 and 7.570 on 8, 16 and 24
+point cubic Berry-phase meshes, so it still changed by 0.009 e between
+the last two (nothing denser was run).  At the 4x4x4 density, more points
+along the strings raised Z* and more strings lowered it, so a cubic
+series can look converged when it is not; vary both separately.  Dense Berry-phase meshes
+need no new SCF: run the SCF with ``IO.DumpChargeDensity T``, then
+CONQUEST again with ``General.LoadRho T`` and ``minE.SelfConsistent F``
+*replacing* any existing ``minE.SelfConsistent`` line (CONQUEST uses the
+first occurrence of a keyword), the dense ``Diag.MPMesh``, and the same
+real-space grid and number of MPI processes; check in ``input.log`` that
+``minE.SelfConsistent`` is ``F`` and in ``Conquest_out`` that no SCF
+iteration was done.  Then run PostProcessCQ on that run.  In the test,
+the band edges printed from such a run on the SCF mesh agreed with the
+SCF to 1e-6 Ha (the density file holds about six significant digits).
+
+::
+
+   Process.BECDispTolerance real (default: 1e-5 bohr; smaller changes are ignored)
+   Process.BECApplyASR boolean (default: F; ASR-corrected tensors in BEC_extended.xyz)
+
+The script ``tools/PostProcessing/make_bec_displacements.py`` creates
+the displaced run directories from a reference directory, sets
+``Process.Job pol`` and ``Process.BerryDirection 0`` in each, and writes
+a ``Conquest_input`` with the ``Process.PolarisationRuns`` block for the
+final step.  The displaced coordinates are written to the base name of
+``IO.Coordinates`` in each directory, ``IO.Coordinates`` is set to it and
+any ``Process.Coordinates`` is removed, so that CONQUEST and
+``PostProcessCQ`` read the same structure.  Keywords are replaced under
+any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored).
+By default the ``*.ion`` files of the reference are copied, and with
+``General.PAOFromFiles T`` the ion files named in
+``ChemicalSpeciesLabel``; ``--copy`` lists other files, which keep their
+path relative to the reference directory and may not name a generated
+file or lie outside that directory.  ``Process.BerryFile``, if set, must
+be a plain file name, since each run needs its own data file.  Run
+PostProcessCQ only after CONQUEST succeeded (``&&``), so that it cannot
+read the wavefunctions of an earlier run:
+
+::
+
+   python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
+   for d in bec_dir/ref bec_dir/a*; do
+      (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"
+   done
+   cd bec_dir && PostProcessCQ
+
+A displacement of 0.01-0.02 bohr is usually suitable; check the
+convergence with the displacement (e.g. compare :math:`\pm 0.02` and
+:math:`\pm 0.01` bohr), the k-point mesh and the SCF.
 
 Go to :ref:`top <post-proc>`.
 

@@ -94,6 +94,10 @@ module io_module
   logical           :: pdb_format, append_coords, pdb_output 
   character(len=1)  :: pdb_altloc
   character(len=80) :: pdb_template
+  ! Departure of the cell read from an orthorhombic one: largest off-diagonal
+  ! component of the cell vectors (coordinate file, file units) or largest
+  ! |angle - 90| (degrees, PDB CRYST1).  Only the diagonal is used here.
+  real(double)      :: cell_nonortho = zero
 
   !Maximum of wallclock time (in seconds): See subroutine 'check_stop' 2018.Jan.17 TM 
   real(double)      :: time_max =zero
@@ -376,6 +380,7 @@ second:   do
              case ('CRYST1')
                 read (pdb_line,'(6x,3f9.3,3f7.2,15x)') &
                      r_super_x, r_super_y, r_super_z, angle
+                cell_nonortho = maxval(abs(angle - 90.0_double))
                 r_super_x = AngToBohr * r_super_x
                 r_super_y = AngToBohr * r_super_y
                 r_super_z = AngToBohr * r_super_z
@@ -417,8 +422,11 @@ second:   do
           ! Read supercell vector - for now it must be orthorhombic so
           ! we use x and y as dummy variables
           read(lun,*) r_super_x, x, y
+          cell_nonortho = max(abs(x), abs(y))
           read(lun,*) x,r_super_y, y
+          cell_nonortho = max(cell_nonortho, abs(x), abs(y))
           read(lun,*) x,y,r_super_z
+          cell_nonortho = max(cell_nonortho, abs(x), abs(y))
           read(lun,*) ni_in_cell
          !2010.06.25 TM (Angstrom Units in coords file, but not pdb)
           if(dist_units == ang) then
