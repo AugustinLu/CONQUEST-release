@@ -260,9 +260,13 @@ module DiagModule
   type(DistributeData) :: DistribH, DistribS
 
   ! Fermi Energy
-  real(double), dimension(2) :: Efermi
+  real(double), dimension(2) :: Efermi, vbm, cbm, gap_d
+  integer, dimension(2) :: vbm_k, cbm_k, gap_k
   integer, dimension(2) :: band_ef
-
+  logical :: flag_integer_occ, flag_check_gap
+  logical, dimension(2) :: flag_gap
+  logical :: flag_adjust_Ef
+  
   ! K-point data - here so that reading of k-points can take place in
   ! different routine to FindEvals
   integer :: nkp
@@ -316,10 +320,12 @@ module DiagModule
   ! that Methfessel-Paxton approximation may casue the bracket search
   ! algorithm to fail.)
   integer :: max_brkt_iterations
+  ! Occupation tolerance (gap detection; develop)
+  real(double), parameter :: tolElec = 1.0e-6_double
   ! Electron-count convergence for the Fermi-level bisection.  The previous
   ! 1e-6 tolerance allowed visibly different occupations and energies to be
   ! accepted after arbitrarily small perturbations of a gapped system.
-  real(double), parameter :: tolElec = 1.0e-10_double
+  real(double), parameter :: tolElecFermi = 1.0e-10_double
   
 contains
 
@@ -534,7 +540,7 @@ contains
     ! Local variables
     real(double)                   :: a, time0, time1, vl, vu, &
          orfac, scale, entropy_total,     &
-         bandE_total, coeff, setA, setB, Eband
+         bandE_total, coeff, setA, setB, Eband, vbm_occ_d, cbm_occ_d
     real(double), dimension(nspin) :: locc, bandE, entropy_local
     real(double), external         :: dlamch
     complex(double_cplx), dimension(:,:), allocatable :: scaledEig, expH_atomf
@@ -606,7 +612,77 @@ contains
     end if
     ! Find Fermi level, given the eigenvalues at all k-points (in w)
     ! if (me < proc_rows*proc_cols) then
+    vbm = -BIG
+    cbm = BIG
+    vbm_k = 0
+    cbm_k = 0
+    gap_k = 0
+    gap_d = BIG
+    flag_gap = .false.
     call findFermi(electrons, evals, matrix_size, nkp, Efermi, occ)
+    ! Test for gap
+    if(flag_smear_type==0.and.flag_check_gap) then
+       do spin=1,nspin
+          ! Find highest occupied band
+          band = nint(electrons(spin))
+          if(electrons(spin) - band < -half - tolElec) band = band - 1
+          vbm(spin) = maxval(evals(band,:,spin))
+          cbm(spin) = minval(evals(band+1,:,spin))
+          vbm_k(spin) = maxloc(evals(band,:,spin),dim=1)
+          cbm_k(spin) = minloc(evals(band+1,:,spin),dim=1)
+          ! How far from zero or one are the VBM and CBM?
+          vbm_occ_d = one - occ(band,vbm_k(spin),spin)/wtk(vbm_k(spin))
+          cbm_occ_d = occ(band+1,cbm_k(spin),spin)/wtk(cbm_k(spin))
+          if((vbm_occ_d<tolElec).and.(cbm_occ_d<tolElec)) then ! gap
+             flag_gap(spin) = .true.
+             do kp=1,nkp
+                if(evals(band+1,kp,spin) - evals(band,kp,spin)<gap_d(spin)) then
+                   gap_d(spin) = evals(band+1,kp,spin) - evals(band,kp,spin)
+                   gap_k(spin) = kp
+                end if
+             end do
+          end if
+       end do
+       if(flag_fix_spin_population) then ! Separate fermi levels
+          do spin=1,nspin
+             if(flag_gap(spin).and.flag_adjust_Ef) then
+                Efermi(spin) = half*(cbm(spin)+vbm(spin))
+                if(inode==ionode.and.iprint_DM + min_layer >= 2) call write_gaps(spin_ch=spin)
+                if(inode==ionode.and.iprint_DM + min_layer >= 2) &
+                     write(io_lun,'(4x, "Adjusted Fermi level for spin ", i2, " is ", f12.5)') &
+                     spin,Efermi(spin)
+             else if(flag_gap(spin)) then
+                if(inode==ionode.and.iprint_DM + min_layer >= 2) call write_gaps(spin_ch=spin)
+             end if
+          end do
+       else
+          if(nspin==1) then
+             flag_gap(2) = flag_gap(1)
+          else
+             ! Find lowest gap
+             vbm_k(1) = vbm_k(maxloc(vbm,dim=1))
+             cbm_k(1) = cbm_k(minloc(cbm,dim=1))
+             vbm(1) = maxval(vbm)
+             cbm(1) = minval(cbm)
+             gap_k(1) = minloc(gap_d,dim=1)
+             gap_d(1) = minval(gap_d)
+          end if
+          if((flag_gap(1) .and. flag_gap(2)).and.flag_adjust_Ef) then ! Fermi levels should be same
+             if(inode==ionode.and.iprint_DM + min_layer >= 2) call write_gaps
+             ! Adjust Fermi level to lie at mid-gap and revisit occupancies
+             do spin=1,nspin
+                Efermi(spin) = half*(minval(cbm)+maxval(vbm))
+                if(inode==ionode.and.iprint_DM + min_layer >= 2) &
+                     write(io_lun,'(4x, "Adjusted Fermi level for spin ", i2, " is ", f12.5)') &
+                     spin,Efermi(spin)
+             end do
+          else if(flag_gap(1).or.flag_gap(2)) then
+             if(inode==ionode.and.iprint_DM + min_layer >= 2) call write_gaps
+          end if
+       end if
+    else if(flag_integer_occ) then ! There has to be a gap; Ef set to mid-gap in occupy
+       if(inode==ionode.and.iprint_DM + min_layer >= 2) call write_gaps
+    end if
     ! Allocate space to expand eigenvectors into (i.e. when reversing
     ! ScaLAPACK distribution)
     allocate(expH(matrix_size,prim_size,nspin), STAT=stat)
@@ -640,10 +716,10 @@ contains
        ! Set band_ef: this works because with no spin a factor of two is normally applied
        if(nspin>1) then
           do spin=1,nspin
-             band_ef(spin) = int(electrons(spin))
+             band_ef(spin) = nint(electrons(spin))
           end do
        else
-          band_ef(:) = int(electrons(1))
+          band_ef(:) = nint(electrons(1))
        end if
        flag_excite = .true.
        if(dscf_homo_limit/=0) then
@@ -757,17 +833,17 @@ contains
                   write (io_lun, '(10x,"For spin = ",i1)') spin
              do j = 1, matrix_size, 3
                 if (j == matrix_size) then
-                   write (io_lun, 8) evals(j,i,spin), occ(j,i,spin)
+                   write (io_lun, 8) evals(j,i,spin), occ(j,i,spin)/wtk(i)
                    bandE(spin) = bandE(spin) + evals(j,i,spin) * occ(j,i,spin)
                 else if (j == matrix_size - 1) then
-                   write (io_lun, 9) evals(j,i,spin), occ(j,i,spin), &
-                        evals(j+1,i,spin), occ(j+1,i,spin)
+                   write (io_lun, 9) evals(j,i,spin), occ(j,i,spin)/wtk(i), &
+                        evals(j+1,i,spin), occ(j+1,i,spin)/wtk(i)
                    bandE(spin) = bandE(spin) + evals(j,i,spin) * occ(j,i,spin) + &
                         evals(j+1,i,spin) * occ(j+1,i,spin)
                 else
-                   write (io_lun, 10) evals(j,i,spin), occ(j,i,spin), &
-                        evals(j+1,i,spin), occ(j+1,i,spin), &
-                        evals(j+2,i,spin), occ(j+2,i,spin)
+                   write (io_lun, 10) evals(j,i,spin), occ(j,i,spin)/wtk(i), &
+                        evals(j+1,i,spin), occ(j+1,i,spin)/wtk(i), &
+                        evals(j+2,i,spin), occ(j+2,i,spin)/wtk(i)
                    bandE(spin) = bandE(spin) + evals(j,i,spin) * occ(j,i,spin) + &
                         evals(j+1,i,spin) * occ(j+1,i,spin) + &
                         evals(j+2,i,spin) * occ(j+2,i,spin)
@@ -794,7 +870,7 @@ contains
              if (nspin == 2) &
                   write (io_lun, '(10x,"For spin = ",i1)') spin
              do j = 1, matrix_size
-                write (io_lun, fmt='(10x,i5,f12.5,f6.3)') j, evals(j,i,spin), occ(j,i,spin)
+                write (io_lun, fmt='(10x,i5,f12.5,f6.3)') j, evals(j,i,spin), occ(j,i,spin)/wtk(i)
                 bandE(spin) = bandE(spin) + evals(j,i,spin) * occ(j,i,spin)
              end do ! j=matrix_size
              write (io_lun, &
@@ -812,6 +888,8 @@ contains
        end do ! do i = 1, nkp
     end if ! if(iprint_DM + min_layer>=1.AND.myid==0)
 
+    !------ output eigenvalues  --------
+    if(inode==ionode) call write_eigenvalues(evals,occ,matrix_size,nkp,nspin,kk,wtk,Efermi)
     if(inode==ionode .and. write_ase) call write_eigenvalues_format_ase(evals,occ,matrix_size,nkp,nspin,&
          kk,Efermi,io_ase,ase_file,7+n_species+2+nkp)
     
@@ -932,6 +1010,8 @@ contains
                 do j = 1, matrix_size
                    ! Calculate entropic contribution to electronic energy
                    select case (flag_smear_type)
+                   case (-1) ! Integer occupancies
+                      entropy = zero
                    case (0) ! Fermi smearing
                       if (occ(j,kp,spin) > RD_ERR .and. &
                            (wtk(kp) - occ(j,kp,spin)) > RD_ERR) then
@@ -968,8 +1048,6 @@ contains
           end do ! End do ng = 1, proc_groups
        end do ! End do i = 1, nkpoints_max
     end do ! spin
-    !------ output eigenvalues  --------
-    if(inode==ionode) call write_eigenvalues(evals,matrix_size,nkp,nspin,kk,wtk,Efermi)
     if (iprint_DM + min_layer > 3 .and. inode == ionode) &
          write (io_lun, fmt='(10x,a,2f16.6)') "Entropy, TS: ", entropy, kT * entropy
     ! store entropy as TS instead of S
@@ -2367,8 +2445,35 @@ contains
     ! local variables
     real(double)            :: electrons_total
     real(double) :: locals_occ, localt_occ
-    integer :: ikp, i, ispin
+    integer :: ikp, i, spin, ne
 
+    ! For integer occupancies
+    if(flag_integer_occ) then
+       occ = zero
+       gap_d = BIG
+       do spin=1,nspin
+          ne = nint(electrons(spin))
+          electrons_total = zero
+          vbm(spin) = maxval(eig(ne,:,spin))
+          cbm(spin) = minval(eig(ne+1,:,spin))
+          vbm_k(spin) = maxloc(eig(ne,:,spin),dim=1)
+          cbm_k(spin) = minloc(eig(ne+1,:,spin),dim=1)
+          do ikp=1,nkp
+             occ(1:ne,ikp,spin) = wtk(ikp)
+             if(eig(ne+1,ikp,spin) - eig(ne,ikp,spin)<gap_d(spin)) then
+                gap_d(spin) = eig(ne+1,ikp,spin) - eig(ne,ikp,spin)
+                gap_k(spin) = ikp
+             end if
+          end do
+          ! This is a sign that the system is not suited for integer occupancies
+          if(cbm(spin)<vbm(spin)) then
+             call cq_warn("findFermi"," System may not have integer occupancies: vbm and cbm are ",vbm(spin),cbm(spin))
+          end if
+          Ef(spin) = half*(vbm(spin) + cbm(spin))
+       end do
+       if((cbm(1)-vbm(1))>two*kT.and.(cbm(nspin)-vbm(nspin)>two*kT)) flag_gap = .true.
+       return
+    end if ! Integer occupations
     if (nspin == 2) then
        electrons_total = electrons(1) + electrons(2)
     else
@@ -2476,7 +2581,7 @@ contains
           ! Take first guess as double filling each band at first k
           ! point. Note that electrons(spin) stores number of electrons
           ! in each spin channel
-          ne(spin) = int(electrons(spin))
+          ne(spin) = nint(electrons(spin))
           if (ne(spin) < 1) ne(spin) = 1
           Ef(spin) = eig(ne(spin),1,spin)
 
@@ -2551,7 +2656,7 @@ contains
           ! Fill the bands for the first (electrons-NElec_less) electrons
           if (NElec_less >= electrons(spin)) then
              if (inode == ionode) write (io_lun, 7) myid, spin
-             NELec_less = electrons(spin)
+             NElec_less = electrons(spin)-one
           end if
           thisElec(spin) = zero
           band1: do iband = 1, nbands
@@ -2623,7 +2728,7 @@ contains
        Ef(spin) = half * (lowEf(spin) + highEf(spin))
        call occupy(occ, eig, Ef, thisElec, nbands, nkp, spin=spin)
        counter = 0
-       do while ((abs(thisElec(spin) - electrons(spin))) > tolElec .and. &
+       do while ((abs(thisElec(spin) - electrons(spin))) > tolElecFermi .and. &
             (counter <= maxefermi))
           counter = counter + 1
           if (thisElec(spin) > electrons(spin)) then
@@ -2657,13 +2762,13 @@ contains
 5   format(10x, 'Proc: ', i5, ' findFermi_fixspin: level, Ne: ', 2f12.5)
 6   format(10x, 'Proc: ', i5, ' findFermi_fixspin: found upper bound', f12.5)
 7   format(10x, 'Proc: ', i5, ' findFermi_fixspin: Warning! Diag.NElecLess >= &
-         &total number of electrons for spin channel ', i2, &
-         ' setting it equal to number of electrons, but this is slow &
+         &total number of electrons for spin channel ', i2,/ &
+         12x,' setting it equal to number of electrons, but this is slow &
          &and you may want to change it to something smaller.')
 8   format(10x, 'Proc: ', i5, ' findFermi_fixspin: Warning! the &
          &calculated number of electrons (',f12.5, &
-         ') > electron_number (for spin ', i2, ' ) - 1.0. May be you &
-         &should increase the value of Diag.NElecLess (at the moment =&
+         ') >'/12x,'electron_number (for spin ', i2, ' ) - 1.0. May be you &
+         &should increase the value of Diag.NElecLess '/12x,'(at the moment =&
          & ',f12.5,')')
 10  format(10x, 'Fermi level is ', f12.5)
 11  format(10x, 'Fermi level for spin ', i2, ' is ', f12.5)
@@ -2729,7 +2834,7 @@ contains
        if (iprint_DM + min_layer >= 2 .AND. inode == ionode) &
             write (io_lun, 1) myid, electrons_total
        ! Take first guess as double filling each band at first k point
-       ne = int(electrons_total / two)
+       ne = nint(electrons_total / two)
        if (ne < 1) ne = 1
        ! choose Ef to be the minimum of both spin channels
        ! Ef will be the same for all spin channels for variable spin
@@ -2802,7 +2907,7 @@ contains
        ! Fill the bands for the first (electrons_toal - NElec_less) electrons
        if (NElec_less >= electrons_total) then
           if (inode == ionode) write (io_lun, 6)
-          NELec_less = electrons_total
+          NELec_less = electrons_total - one
        end if
        thisElec = zero
        band1 : do iband = 1, nbands
@@ -2820,7 +2925,7 @@ contains
        lowElec = spin_factor * sum(electrons(:))
        ! check if we indeed have a good lower bound
        if ((electrons_total - lowElec) < two) then
-          if (inode == ionode) write (io_lun, 8) lowElec, NElec_less
+          if (inode == ionode) write (io_lun, 7) myid, lowElec, NElec_less
           ! find the lowest energy and start from there
           lband = 1
           lkp = 1
@@ -2878,7 +2983,7 @@ contains
     call occupy(occ, eig, Ef, electrons, nbands, nkp)
     thisElec = spin_factor * sum(electrons(:))
     counter = 0
-    do while ((abs(thisElec - electrons_total)) > tolElec .and. &
+    do while ((abs(thisElec - electrons_total)) > tolElecFermi .and. &
          (counter <= maxefermi))
        counter = counter + 1
        if (thisElec > electrons_total) then
@@ -2903,9 +3008,13 @@ contains
 4   format(10x, 'Proc: ', i5, ' findFermi_varspin: found upper bound ', f12.5)
 5   format(10x, 'Proc: ', i5, ' bracketed Ef: ', 2f12.5)
 6   format(10x, 'In findFermi, Warning! Diag.NElecLess >= total number &
-         &of electrons, setting it equal to number of electrons, but &
-         &this is slow and you may want to change it to something &
-         &smaller.')
+         &of electrons, setting it equal to number of electrons, '/12x, &
+         'but this is slow and you may want to change it to something smaller.')
+7   format(10x, 'Proc: ', i5, ' findFermi_varspin: Warning! the &
+         &calculated number of electrons (',f12.5, &
+         ') > '/12x,'electron_number - 2.0. May be you &
+         &should increase the value of Diag.NElecLess (at the moment =&
+         & ',f12.5,')')    
 8   format(10x, 'Fermi level is ', f12.5)
 
   end subroutine findFermi_varspin
@@ -2976,8 +3085,9 @@ contains
     integer,      optional,         intent(in)  :: spin
 
     ! local variables
-    integer :: ikp, iband, ss
+    integer :: ikp, iband, ss, ne
     integer :: ss_start, ss_end
+    real(double) :: locc
 
     if (nspin == 2 .and. present(spin)) then
        ss_start = spin
@@ -2986,19 +3096,27 @@ contains
        ss_start = 1
        ss_end = nspin
     end if
-
+    if(flag_integer_occ) then
+       do ss=ss_start,ss_end
+          occ(:,:,ss) = zero
+          ne = nint(electrons(ss))
+          do ikp=1,nkp
+             occ(1:ne,ikp,ss) = wtk(ikp)
+          end do
+       end do
+       return
+    end if
     electrons = zero
     labspin: do ss = ss_start, ss_end
        kp: do ikp = 1, nkp
           band: do iband = 1, nbands
              select case (flag_smear_type)
              case (0) ! Fermi smearing
-                occu(iband,ikp,ss) = &
-                     wtk(ikp) * fermi(ebands(iband,ikp,ss) - Ef(ss), kT)
+                locc = fermi(ebands(iband,ikp,ss) - Ef(ss), kT)
+                occu(iband,ikp,ss) = wtk(ikp) * locc
              case (1) ! Methfessel Paxton smearing
-                occu(iband,ikp,ss) = &
-                     wtk(ikp) * MP_step(ebands(iband,ikp,ss) - Ef(ss), &
-                     iMethfessel_Paxton, kT)
+                locc = MP_step(ebands(iband,ikp,ss) - Ef(ss), iMethfessel_Paxton, kT)
+                occu(iband,ikp,ss) = wtk(ikp) * locc
              case default
                 call cq_abort ("FindEvals: Smearing flag not recognised",&
                      flag_smear_type)
@@ -3035,6 +3153,89 @@ contains
   end subroutine occupy
   !!***
 
+
+  ! -----------------------------------------------------------------------------
+  ! Subroutine write_gaps
+  ! -----------------------------------------------------------------------------
+
+  !!****f* DiagModule/write_gaps *
+  !!
+  !!  NAME
+  !!   write_gaps
+  !!  USAGE
+  !!   write_gaps
+  !!  PURPOSE
+  !!   Writes out gaps (when there is one)
+  !!
+  !!  INPUTS
+  !!
+  !!  USES
+  !!   units, global
+  !!  AUTHOR
+  !!   D.R.Bowler
+  !!  CREATION DATE
+  !!   31/07/2026
+  !!  MODIFICATION HISTORY
+  !!   2026/09/15 16:03 dave
+  !!    Added Fermi level output for linear scaling
+  !!  SOURCE
+  subroutine write_gaps(spin_ch)
+
+    use units
+    use global_module,   only: nspin, flag_fix_spin_population, flag_diagonalisation, mu_DMM
+
+    implicit none
+
+    ! Passed variables
+    integer, optional :: spin_ch
+
+    ! Local variables
+    integer :: spin, spin_st, spin_end
+
+    if(present(spin_ch)) then
+       spin_st = spin_ch
+       spin_end = spin_ch
+    else if(nspin>1.and.flag_fix_spin_population) then
+       spin_st = 1
+       spin_end = nspin
+    else
+       spin_st = 1
+       spin_end = 1
+    end if
+    if(flag_diagonalisation.and.(flag_smear_type==0.or.flag_integer_occ).and.myid==0) then
+       do spin=spin_st,spin_end
+          if(flag_gap(spin)) then
+             if(nspin>1.and.flag_fix_spin_population) then!spin_end-spin_st>0) then
+                write(io_lun,fmt='(4x,"Spin ",i1," gap found.  VBM=",f12.5," ",a2," CBM=", &
+                     f12.5," ",a2," Gap ",f12.5," ",a2)') &
+                     spin,en_conv*vbm(spin),en_units(energy_units), &
+                     en_conv*cbm(spin),en_units(energy_units),&
+                     en_conv*(cbm(spin)-vbm(spin)),en_units(energy_units)
+             else
+                write(io_lun,fmt='(4x,"Gap found.  VBM=",f12.5," ",a2," CBM=",f12.5," ",a2," Gap ",f12.5," ",a2)') &
+                     en_conv*vbm(spin),en_units(energy_units),&
+                     en_conv*cbm(spin),en_units(energy_units),&
+                     en_conv*(cbm(spin)-vbm(spin)),en_units(energy_units)
+             end if
+             if(vbm_k(spin)==cbm_k(spin)) then
+                write(io_lun,fmt='(4x,"Direct gap found at ",3f8.4," (1/a0)")') kk(:,gap_k(spin))
+             else
+                write(io_lun,fmt='(4x,"Indirect gap found; smallest direct gap is ",f12.5," ",a2," at ",3f6.2," (1/a0)")') &
+                     en_conv*gap_d(spin),en_units(energy_units),kk(:,gap_k(spin))
+                write(io_lun,fmt='(4x,"VBM is at ",3f8.4," (1/a0)")') kk(:,vbm_k(spin))
+                write(io_lun,fmt='(4x,"CBM is at ",3f8.4," (1/a0)")') kk(:,cbm_k(spin))
+             end if
+          end if
+          write(io_lun,fmt='(4x,"Fermi level= ",f12.5," ",a2)') en_conv*Efermi(spin),en_units(energy_units)
+       end do
+    else if(.not.flag_diagonalisation.and.myid==0) then
+       do spin=spin_st,spin_end
+          write(io_lun,fmt='(4x,"Fermi level= ",f12.5," ",a2)') en_conv*mu_DMM(spin),en_units(energy_units)
+       end do
+    end if
+    return
+  end subroutine write_gaps
+  !!***
 
   ! -----------------------------------------------------------------------------
   ! Function fermi

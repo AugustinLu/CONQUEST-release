@@ -232,6 +232,7 @@ contains
     use XC,                     only: flag_functional_type, flag_different_functional
     use H_matrix_module, only:  num_plusUproj, info_plusUproj, plusUvalue, & ! 2024.05.20 nakata DFT+U
                                 flag_plusUproj_atom, w_plusUproj_pao, half_w_plusUproj_pao ! 2024.05.20 nakata DFT+U
+    use DiagModule, only: flag_check_gap, flag_adjust_Ef
 
 
     implicit none
@@ -640,6 +641,12 @@ contains
           ne_spin_in_cell(2) = ne_spin_in_cell(1) - ne_magn_in_cell
        end if
        !
+    else ! No spin and odd number of electrons
+       if(mod(nint(ne_in_cell),2)==1) then ! Odd number of electrons
+          flag_check_gap = .false.
+          flag_adjust_Ef = .false.
+          call cq_warn(sub_name,"Without spin, will not adjust Ef for an odd number of electrons: ",ne_in_cell)
+       end if
     end if
     !
     ! Calculate the number of electrons in the spin channels
@@ -936,6 +943,8 @@ contains
   !!     Set flag_out_wf = .true. expricitly when flag_write_projected_DOS is .true.
   !!   2026/07/03 09:47 dave
   !!     Turn off WF and/or pDOS output except for static, diagonalisation runs
+  !!   2026/08/13 Augustin Lu
+  !!     Remove the obsolete IO.AtomCoordsXYZ input option.
   !!  TODO
   !!  SOURCE
   !!
@@ -1057,7 +1066,7 @@ contains
          pdb_output, banner, get_file_name, time_max, &
          flag_MatrixFile_RankFromZero, flag_MatrixFile_BinaryFormat, &
          flag_MatrixFile_BinaryFormat_Grab, flag_MatrixFile_BinaryFormat_Dump, &
-         flag_MatrixFile_BinaryFormat_Dump_END, atom_output_threshold, flag_coords_xyz
+         flag_MatrixFile_BinaryFormat_Dump_END, atom_output_threshold
 
     use group_module,     only: part_method, HILBERT, PYTHON
     use H_matrix_module,  only: flag_write_locps, flag_dump_locps, &
@@ -1315,7 +1324,6 @@ contains
        InitAtomicDistance_min = fdf_double('IO.InitAtomicDistance_min',  0.5_double)
     end if
     atom_output_threshold = fdf_integer('IO.AtomOutputThreshold',200)
-    flag_coords_xyz = fdf_boolean('IO.AtomCoordsXYZ',.false.)
     call my_barrier()
     !
     !
@@ -3052,6 +3060,8 @@ contains
        write(io_lun,fmt='(6x,"Solving for the K matrix using ",a16)') 'diagonalisation '
        if(iprint_init>0) then
           select case (flag_smear_type)
+          case(-1)
+             write(io_lun,'(6x,"Using integer occupancies")')
           case (0)
              write(io_lun,'(6x,"Using Fermi-Dirac smearing")')
           case (1)
@@ -3116,15 +3126,15 @@ contains
 
     if(iprint_init>0) then
        if(flag_vary_basis) then
-          write(io_lun,fmt='(10x,"Support function tolerance:  ",f12.8)') energy_tolerance
+          write(io_lun,fmt='(10x,"Support function tolerance:  ",e10.3)') energy_tolerance
           write(io_lun,fmt='(10x,"Support function iterations: ",i4)') n_support_iterations
        end if
        if(flag_self_consistent) then
-          write(io_lun,fmt='(10x,"SCF tolerance:               ",f12.8)') sc_tolerance
+          write(io_lun,fmt='(10x,"SCF tolerance:               ",e10.3)') sc_tolerance
           write(io_lun,fmt='(10x,"SCF iterations:              ",i4)') maxitersSC
        end if
        if(.not.flag_diagonalisation) then
-          write(io_lun,fmt='(10x,"O(N) tolerance:              ",f12.8)') L_tolerance
+          write(io_lun,fmt='(10x,"O(N) tolerance:              ",e10.3)') L_tolerance
           write(io_lun,fmt='(10x,"O(N) iterations:             ",i4)') n_L_iterations
        end if
     end if
@@ -3286,7 +3296,7 @@ contains
          area_general, ni_in_cell, numprocs,   &
          species_glob, io_lun, io_ase, ase_file, write_ase, flag_calc_pol, &
          fractional_recip_to_cart, cart_recip_to_fractional, &
-         reciprocal_lattice_norm
+         reciprocal_lattice_norm, flag_fix_spin_population, nspin
     use numbers,         only: zero, one, two, pi, RD_ERR, half
     use GenComms,        only: cq_abort, cq_warn, gcopy
     use input_module
@@ -3295,13 +3305,13 @@ contains
     use DiagModule,      only: nkp, kk, wtk, kT, maxefermi,          &
          flag_smear_type, iMethfessel_Paxton,  &
          max_brkt_iterations, gaussian_height, &
-         finess, NElec_less
+         finess, NElec_less, flag_integer_occ, flag_adjust_Ef, flag_check_gap
     use energy,          only: SmearingType, MPOrder
     use memory_module,   only: reg_alloc_mem, reg_dealloc_mem,       &
          type_dbl
     use species_module,  only: nsf_species
     use units, only: en_conv, en_units, energy_units
-    use ELPA_module, only: flag_use_elpa, elpa_solver, elpa_kernel, elpa_API, flag_elpa_dummy, &
+    use ELPA_module, only: flag_use_elpa, elpa_solver, elpa_kernel, elpa_API_version, flag_elpa_dummy, &
          flag_elpa_GPU
 
     implicit none
@@ -3333,6 +3343,15 @@ contains
     kT = fdf_double('Diag.kT',0.001_double)
     ! Method to approximate step function for occupation number
     flag_smear_type = fdf_integer('Diag.SmearingType',0)
+    flag_integer_occ = fdf_boolean('Diag.IntegerOccs',.false.)
+    if(flag_integer_occ) then
+       if(nspin>1.and.(.not.flag_fix_spin_population)) &
+            call cq_abort("Cannot have free spin population with integer occupancies")
+       flag_smear_type = -1
+    end if
+    flag_adjust_Ef = fdf_boolean('Diag.AdjustEf',.true.)
+    flag_check_gap = .true.
+    if(flag_smear_type==1) flag_check_gap = .false.
     SmearingType = flag_smear_type
     iMethfessel_Paxton = fdf_integer('Diag.MPOrder',0)
     MPOrder = iMethfessel_Paxton
@@ -3457,7 +3476,7 @@ contains
 
     if( flag_use_elpa ) then
        if(flag_elpa_dummy) call cq_abort("Code compiled without ELPA! Set Diag.UseELPA F")
-       elpa_API = fdf_integer('Diag.ELPA_API',20181113)
+       elpa_API_version = fdf_integer('Diag.ELPA_API', elpa_API_version)
        elpa_solver = fdf_string(16,'Diag.ELPASolver','ELPA1')
        if(leqi(elpa_solver,'ELPA1')) then
           elpa_kernel = "NONE"
@@ -3475,6 +3494,9 @@ contains
           call cq_abort("Invalid Diag.ELPASolver " // elpa_solver )
        endif
        flag_elpa_GPU = fdf_boolean('Diag.ELPA_GPU',.false.)
+       if (flag_elpa_GPU .and. elpa_API_version < 20232311) &
+          call cq_abort("GPU support with ELPA requires minimum API version 20232311, &
+                  which comes with ELPA 2023.11.001")
     else
        elpa_solver = "NONE"
        elpa_kernel = "NONE"
@@ -3489,8 +3511,8 @@ contains
           nkp_lines = fdf_integer('Diag.NumKptLines',1)
           if(iprint_init>1.AND.inode==ionode) then
              write(io_lun,fmt='(8x,"Number of Kpoint lines: ",i4)') nkp_lines
-          else
-             write(io_lun,fmt='(4x,"Using ",i3," lines of k-points specified by user")')
+          else if(inode==ionode) then
+             write(io_lun,fmt='(8x,"Using ",i3," lines of k-points specified by user")') nkp_lines
           end if
           if(nkp_lines<1) call cq_abort("Need to specify how many kpoint lines !",nkp_lines)
           nkp_in_line = fdf_integer('Diag.NumKpts',2)
@@ -3530,7 +3552,7 @@ contains
              dky = (kk_tmp(2,i+1) - kk_tmp(2,i))/real(nkp_in_line-1,double)
              dkz = (kk_tmp(3,i+1) - kk_tmp(3,i))/real(nkp_in_line-1,double)
              if(iprint_init>1.AND.inode==ionode) &
-                  write(io_lun,fmt='(2x,"K-point spacing along line : ",i3,3f7.3)') i,dkx,dky,dkz
+                  write(io_lun,fmt='(8x,"K-point spacing along line : ",i3,3f7.3)') (i+1)/2,dkx,dky,dkz
              ! Number of points in line
              inc = nkp_in_line
              if(i<2*nkp_lines-1) then ! If last point is the same as first point of next line, ignore
@@ -3824,7 +3846,7 @@ contains
 3   format(8x,'Proc grid (row, col): ',2i5)
 4   format(/8x,'***WARNING***',/,2x,&
          'No Kpoints block found - defaulting to Gamma point')
-51  format(/8x,i4,' symmetry inequivalent Kpoints in Cartesian form (1/A): ')
+51  format(/8x,i4,' symmetry inequivalent Kpoints in Cartesian form (1/a0): ')
 7   format(8x,' All ',i4,' Kpoints in fractional coordinates: ')
 9   format(/8x,'***WARNING***',/,8x,&
          'Specified Kpoint mesh shift in fractional coords >= 1.0.')

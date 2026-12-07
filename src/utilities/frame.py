@@ -1,6 +1,5 @@
 import re
 import numpy as np
-from pdb import set_trace
 
 # 2026/07/29 lu
 # Use NumPy directly; current SciPy no longer exports NumPy's array helpers.
@@ -8,7 +7,6 @@ from pdb import set_trace
 # Regular expressions
 cell_re = re.compile('cell_vectors(.*?)end cell_vectors', re.M | re.S)
 stress_re = re.compile('stress_tensor(.*?)end stress_tensor', re.M | re.S)
-position_re = re.compile('positions(.*?)end positions', re.M | re.S)
 position_re = re.compile('positions(.*?)end positions', re.M | re.S)
 velocity_re = re.compile('velocities(.*?)end velocities', re.M | re.S)
 force_re = re.compile('forces(.*?)end forces', re.M | re.S)
