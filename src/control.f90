@@ -3322,6 +3322,10 @@ contains
             cell_vec_len(1), d_units(dist_units), cell_vec_len(2), d_units(dist_units), cell_vec_len(3), d_units(dist_units)
        end if
        call write_atomic_positions("UpdatedAtoms.dat", trim(pdb_template))
+       ! The line searches return the enthalpy H = E + PV of the accepted
+       ! cell; recover that state's energy for the trajectory frame instead
+       ! of writing the energy of the starting cell.
+       energy1 = enthalpy1 - press*abs(cell_vol)
        if (flag_write_extxyz .and. mod(iter,XYZfreq) == 0) call write_extxyz('trajectory.xyz', energy1, tot_force, stress)
        ! Analyse Stresses and energies
        dH = enthalpy1 - enthalpy0
