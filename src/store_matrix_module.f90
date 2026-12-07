@@ -33,8 +33,8 @@ module store_matrix
   ! The legacy InfoGlobal file stores only three cell-vector lengths.  Keep
   ! the full lattice associated with the in-memory matrix snapshot as well,
   ! so matrix remapping can distinguish affine shear from ionic motion.
-  real(double) :: stored_lat_vec(3,3)
-  logical :: stored_lat_vec_valid = .false.
+  ! Set once an InfoGlobal file without a full lattice has been read.
+  logical :: legacy_lattice_warning_issued = .false.
 
   ! matrix_store : 
   !   It includes the information of a matrix in my process.
@@ -75,7 +75,12 @@ module store_matrix
      integer :: MDstep                       ! Will be used as "***"
      integer :: ni_in_cell, numprocs         ! number of atoms, number of MPI processes
      integer :: npcellx, npcelly, npcellz    ! partition
-     real(double), dimension(3) :: cell_vec_len  ! cell length (should be changed to 3x3 cell parameters)
+     real(double), dimension(3) :: cell_vec_len  ! cell length (kept for older readers)
+     ! Full lattice of the saved state (vectors in columns).  Written after
+     ! the index line of InfoGlobal so that older readers still work; files
+     ! written before it existed leave lat_vec_valid false.
+     real(double), dimension(3,3) :: lat_vec
+     logical :: lat_vec_valid = .false.
      integer, allocatable :: glob_to_node(:)     ! global id of atoms -> index of MPI-process
      real(double), allocatable :: atom_coord(:,:)! atomic coordinates (3, global-id)
      real(double), allocatable :: atom_veloc(:,:)! atomic velocities  (3, global-id)
@@ -754,8 +759,6 @@ contains
        flag_velocity = .false.
        call set_InfoMatGlobal(mat_global_tmp, step=step_local)
     endif
-    stored_lat_vec = lat_vec
-    stored_lat_vec_valid = .true.
 
     ! Open InfoGlobal.dat and write data.
     if(inode == ionode) then
@@ -786,6 +789,13 @@ contains
        endif
 
        write (lun,*) index_local,' = index_local in dump_InfoMatGlobal'
+       ! Full lattice of this saved state, one vector (column of A) per
+       ! line.  Needed to separate a homogeneous (affine) cell change from
+       ! ionic displacement when the matrices are reused.
+       do iglob = 1, 3
+          write (lun,fmt='(3e25.15,a,i1)') mat_global_tmp%lat_vec(1:3,iglob), &
+               ' lattice vector ', iglob
+       enddo
 
        call io_close (lun)
     endif
@@ -822,7 +832,8 @@ contains
 
     ! Module usage
     use numbers, ONLY: zero
-    use global_module, ONLY: ni_in_cell,numprocs,cell_vec_len,id_glob, atom_coord
+    use global_module, ONLY: ni_in_cell,numprocs,cell_vec_len,id_glob, atom_coord, &
+         lat_vec
     use GenComms, ONLY: cq_abort
     use group_module, ONLY: parts
 
@@ -848,6 +859,8 @@ contains
     mat_glob%cell_vec_len(1)     = cell_vec_len(1)
     mat_glob%cell_vec_len(2)     = cell_vec_len(2)
     mat_glob%cell_vec_len(3)     = cell_vec_len(3)
+    mat_glob%lat_vec             = lat_vec
+    mat_glob%lat_vec_valid       = .true.
 
     mat_glob%npcellx     = parts%ngcellx
     mat_glob%npcelly     = parts%ngcelly
@@ -1024,6 +1037,16 @@ contains
           write(io_lun, *) 'ERROR: Index in the file InfoGlobal.*** is different. ',filename,index_in_file
           call cq_abort(' ERROR in Reading InfoGlobal ')
        endif
+       ! Full lattice (absent in files written by older versions)
+       InfoGlob%lat_vec_valid = .true.
+       do ig = 1, 3
+          read(lun,*,iostat=istat) InfoGlob%lat_vec(1:3,ig)
+          if (istat /= 0) then
+             InfoGlob%lat_vec_valid = .false.
+             exit
+          end if
+       enddo
+       if (.not. InfoGlob%lat_vec_valid) InfoGlob%lat_vec = 0.0_double
 
        call io_close (lun)
     endif !(inode == ionode) 
@@ -1042,6 +1065,8 @@ contains
     call gcopy(InfoGlob%cell_vec_len(1))
     call gcopy(InfoGlob%cell_vec_len(2))
     call gcopy(InfoGlob%cell_vec_len(3))
+    call gcopy(InfoGlob%lat_vec, 3, 3)
+    call gcopy(InfoGlob%lat_vec_valid)
 
     call gcopy(InfoGlob%glob_to_node, ni_in_cell)
     call gcopy(InfoGlob%MDstep)
@@ -1105,8 +1130,8 @@ contains
     rms_change = (scale_x - one)**2 + (scale_y - one)**2 + (scale_z - one)**2
     rms_change = sqrt(rms_change)
     lattice_change = zero
-    if (stored_lat_vec_valid) &
-         lattice_change = sqrt(sum((lat_vec-stored_lat_vec)**2))
+    if (InfoGlob%lat_vec_valid) &
+         lattice_change = sqrt(sum((lat_vec-InfoGlob%lat_vec)**2))
     if(rms_change > small_change .and. inode == ionode) &
          write(io_lun,fmt='(4x,a,3f20.10)') 'WARNING!! Big change of the cell', scale_x, scale_y,scale_z
 
@@ -1116,11 +1141,18 @@ contains
        enddo
     else
        ! Compare positions with the affine image of the old lattice.  The
-       ! in-memory snapshot is needed when angles change; lengths alone cannot
-       ! reconstruct a sheared cell.
-       if (stored_lat_vec_valid) then
-          old_lat_vec = stored_lat_vec
+       ! saved lattice of this checkpoint is needed when angles change;
+       ! lengths alone cannot reconstruct a sheared cell.
+       if (InfoGlob%lat_vec_valid) then
+          old_lat_vec = InfoGlob%lat_vec
        else
+          ! Older InfoGlobal files store only lengths: assume the old
+          ! vectors were parallel to the current ones (exact only when the
+          ! cell angles have not changed).
+          if (.not. legacy_lattice_warning_issued .and. inode == ionode) &
+               write(io_lun,fmt='(4x,a)') 'WARNING!! InfoGlobal file has no '// &
+               'full lattice; assuming unchanged cell angles for matrix reuse'
+          legacy_lattice_warning_issued = .true.
           old_lat_vec(:,1) = lat_vec(:,1)/scale_x
           old_lat_vec(:,2) = lat_vec(:,2)/scale_y
           old_lat_vec(:,3) = lat_vec(:,3)/scale_z
