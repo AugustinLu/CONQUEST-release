@@ -200,6 +200,11 @@ contains
     integer      :: num_move_atom
     real(double) :: num_move_atom_real
     real(double), dimension(3) :: angle
+    ! PDB SCALE records (as read by the solver): orientation and origin
+    real(double), dimension(3,3) :: pdb_scale
+    real(double), dimension(3)   :: pdb_origin
+    logical,      dimension(3)   :: scale_found
+    real(double) :: scale_diag
     character(len=80) :: pdb_line
     character(len=2)  :: atom_name
 
@@ -270,6 +275,9 @@ first:    do
           call reg_alloc_mem(area_init, 4*ni_in_cell,type_int)
 
           i = 0
+          pdb_scale = zero
+          pdb_origin = zero
+          scale_found = .false.
 second:   do
              read (lun, '(a)', iostat=ios) pdb_line
              ! End of file?
@@ -394,8 +402,39 @@ second:   do
                 write(io_lun,4) r_super_x, r_super_y, r_super_z
 4               format(/10x,'The simulation box has the following dimensions',/, &
                        10x,'a = ',f9.5,' b = ',f9.5,' c = ',f9.5,' a.u.')
+             case ('SCALE1','SCALE2','SCALE3')
+                j = iachar(pdb_line(6:6)) - iachar('0')
+                read (pdb_line(11:55),'(3f10.6,5x,f10.5)') &
+                     pdb_scale(j,:), pdb_origin(j)
+                scale_found(j) = .true.
              end select
           end do second
+          ! The solver takes the cell orientation from SCALE when present
+          ! (CRYST1 angles cannot express a rotated cell).  Here a SCALE
+          ! matrix must be diagonal; otherwise the lattice is general.
+          if (any(scale_found) .and. .not. all(scale_found)) &
+               call cq_abort("PDB file contains an incomplete SCALE matrix")
+          if (all(scale_found)) then
+             scale_diag = max(abs(pdb_scale(1,1)), abs(pdb_scale(2,2)), &
+                  abs(pdb_scale(3,3)))
+             do j = 1, 3
+                if (pdb_scale(j,j) <= 1.0e-6_double*scale_diag) &
+                     flag_general_lattice = .true.
+                if (any(abs(pdb_scale(j,:)) > 1.0e-6_double*scale_diag .and. &
+                     [1,2,3] /= j)) flag_general_lattice = .true.
+             end do
+             if (.not. flag_general_lattice) then
+                ! Lengths and origin as the solver uses them
+                r_super_x = AngToBohr/pdb_scale(1,1)
+                r_super_y = AngToBohr/pdb_scale(2,2)
+                r_super_z = AngToBohr/pdb_scale(3,3)
+                do i = 1, ni_in_cell
+                   atom_coord(1,i) = atom_coord(1,i) + r_super_x*pdb_origin(1)
+                   atom_coord(2,i) = atom_coord(2,i) + r_super_y*pdb_origin(2)
+                   atom_coord(3,i) = atom_coord(3,i) + r_super_z*pdb_origin(3)
+                end do
+             end if
+          end if
           ! Wrap coordinates along the Cartesian axes; a general lattice is
           ! left unwrapped (only jobs that do not use the cell may proceed)
           cell(1) = r_super_x
