@@ -2,7 +2,7 @@
 # Run an extreme-skew spatial-decomposition check on one and two MPI ranks.
 # Two atoms: allow one atom per rank so the two-rank cases really use two.
 # run_all_tests: atoms-per-rank 1
-# run_all_tests: require-ranks
+# run_all_tests: require-ranks 2
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

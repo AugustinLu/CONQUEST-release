@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# run_all_tests: require-ranks
+# run_all_tests: require-ranks 2
+# run_all_tests: atoms-per-rank 1
 # Validate published 3R graphite SFC/MPI behaviour and electronic structure.
 set -euo pipefail
 

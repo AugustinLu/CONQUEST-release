@@ -97,7 +97,8 @@ def discover_atom_counts(test_dir: Path) -> list[int]:
 
 DEFAULT_ATOMS_PER_RANK = 3
 ATOMS_PER_RANK_PATTERN = re.compile(r"run_all_tests:\s*atoms-per-rank\s+(\d+)")
-REQUIRE_RANKS_PATTERN = re.compile(r"run_all_tests:\s*require-ranks\b")
+REQUIRE_RANKS_PATTERN = re.compile(r"run_all_tests:\s*require-ranks(?:\s+(\d+))?\b")
+DEFAULT_REQUIRED_RANKS = 2
 
 
 def rank_limit(atom_count: int | None, maximum: int,
@@ -124,20 +125,25 @@ def workflow_atoms_per_rank(command: list[str]) -> int:
     return max(1, int(match.group(1))) if match else DEFAULT_ATOMS_PER_RANK
 
 
-def workflow_requires_ranks(command: list[str]) -> bool:
-    """True when a workflow declares `# run_all_tests: require-ranks`.
+def workflow_required_ranks(command: list[str]) -> int:
+    """Minimum MPI rank count declared by `# run_all_tests: require-ranks [N]`.
 
-    Such a workflow compares results across MPI rank counts, so a launch
-    whose rank count the harness had to reduce leaves it without the
-    coverage it claims; the test is then reported INCOMPLETE, not PASS.
+    Such a workflow compares results across MPI rank counts.  It is reported
+    INCOMPLETE, not PASS, unless some launch really ran on at least N ranks
+    (default 2) and no launch was reduced by the MPI guard.  The rank count the
+    harness passes in NP can itself be lowered (--max-mpi, atoms per rank),
+    so the check uses the ranks actually used.  Returns 0 when not declared.
     """
     if len(command) < 2:
-        return False
+        return 0
     try:
         source = Path(command[1]).read_text(errors="replace")
     except OSError:
-        return False
-    return bool(REQUIRE_RANKS_PATTERN.search(source))
+        return 0
+    match = REQUIRE_RANKS_PATTERN.search(source)
+    if not match:
+        return 0
+    return max(1, int(match.group(1))) if match.group(1) else DEFAULT_REQUIRED_RANKS
 
 
 def canonical_entrypoint(test_dir: Path, number: int) -> tuple[str, list[str]]:
@@ -706,7 +712,12 @@ def main() -> int:
         if rank_downgrades:
             print(f"WARNING: {name}: {len(rank_downgrades)} MPI launch(es) ran on fewer "
                   "ranks than requested", flush=True)
-            if status == "PASS" and workflow_requires_ranks(command):
+        required_ranks = workflow_required_ranks(command)
+        if required_ranks and (rank_downgrades or max(ranks_used, default=0) < required_ranks):
+            if max(ranks_used, default=0) < required_ranks:
+                print(f"WARNING: {name}: needs a launch on {required_ranks} MPI ranks; "
+                      f"ranks used {ranks_used or 'none'}", flush=True)
+            if status == "PASS":
                 status = "INCOMPLETE"
         highlights = extract_highlights(
             [log_path, test_dir / "Conquest_out"], limit=8
@@ -724,6 +735,7 @@ def main() -> int:
             "mpi_ranks_used": ranks_used,
             "mpi_invocations": len(guard_records),
             "mpi_rank_downgrades": rank_downgrades,
+            "mpi_required_ranks": required_ranks,
             "entrypoint": entrypoint,
             "log": str(log_path),
             "highlights": highlights,
