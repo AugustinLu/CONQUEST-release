@@ -547,12 +547,14 @@ contains
  
     use input_module,     only: io_assign, io_close
     use units,            only: HaToEv, BohrToAng, HaBohr3ToGPa
+    use global_module,    only: lat_vec_inv
  
     ! passed variables
     class(type_md_model), intent(inout)   :: mdl
  
     ! local variables
     integer                               :: lun1, lun2, i
+    real(double), dimension(3)            :: fractional
  
     if (inode==ionode) then
       if (flag_MDdebug .and. iprint_MD > 1) &
@@ -577,9 +579,12 @@ contains
       end if
  
       do i=1,mdl%natoms
-        write(lun1,'(3e20.12)') mdl%pos_x(i)/mdl%lat_a, &
-                                mdl%pos_y(i)/mdl%lat_b, &
-                                mdl%pos_z(i)/mdl%lat_c
+        ! Fractional coordinates s = A^-1 r.  Dividing each Cartesian
+        ! component by a lattice-vector length is only valid for an
+        ! axis-aligned orthorhombic cell.
+        fractional = matmul(lat_vec_inv, &
+             (/ mdl%pos_x(i), mdl%pos_y(i), mdl%pos_z(i) /))
+        write(lun1,'(3e20.12)') fractional
         write(lun2,'(3e20.12)') mdl%atom_force(:,i)*HaToeV/BohrToAng
       end do
       call io_close(lun1)
