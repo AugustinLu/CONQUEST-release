@@ -916,4 +916,45 @@ contains
     return
   end subroutine fft3_SF
 
+  !!****f* fft_module/refresh_reciprocal_vectors *
+  !! PURPOSE
+  !!  Re-express the stored reciprocal vectors and Hartree kernel after a
+  !!  change of lattice.  Each stored G keeps its integer FFT frequency
+  !!  n = A_old^T G/(2 pi), and becomes G' = 2 pi A_new^-T n.  Only the
+  !!  reciprocal points owned by this rank (z_columns_node(inode)*n_grid_z)
+  !!  are updated; padding up to maxngrid stays zero instead of receiving
+  !!  1/|0|^2.
+  !! INPUTS
+  !!  old_lattice: direct lattice (vectors in columns) before the change.
+  !!  lat_vec_inv in global_module must already hold the new A^-1.
+  !! SOURCE
+  !!
+  subroutine refresh_reciprocal_vectors(old_lattice)
+
+    use numbers,       only: zero, one, two, pi, RD_ERR
+    use global_module, only: lat_vec_inv
+    use GenComms,      only: inode
+    use dimens,        only: n_grid_z
+
+    implicit none
+
+    real(double), intent(in) :: old_lattice(3,3)
+    real(double) :: frequency(3), gcart(3), r2
+    integer :: j
+
+    do j = 1, z_columns_node(inode)*n_grid_z
+       frequency = matmul(transpose(old_lattice), recip_vector(j,:))/(two*pi)
+       gcart = matmul(transpose(lat_vec_inv), frequency)
+       recip_vector(j,:) = two*pi*gcart
+       r2 = dot_product(gcart, gcart)
+       if (j /= i0 .and. r2 > RD_ERR) then
+          hartree_factor(j) = one/r2
+       else
+          hartree_factor(j) = zero
+       end if
+    end do
+
+  end subroutine refresh_reciprocal_vectors
+  !!***
+
 end module fft_module

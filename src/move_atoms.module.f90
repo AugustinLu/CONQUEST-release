@@ -4944,7 +4944,7 @@ contains
     use timer_module
     use dimens, ONLY: volume, grid_point_volume, &
          one_over_grid_point_volume, n_grid_x, n_grid_y, n_grid_z
-    use fft_module, ONLY: recip_vector, hartree_factor, i0
+    use fft_module, only: refresh_reciprocal_vectors
     use DiagModule, ONLY: kk, nkp
     use input_module,         only: leqi
 
@@ -5034,15 +5034,7 @@ contains
           kk(:,i) = two*pi*matmul(transpose(lat_vec_inv), recip_frac)
        end do
     end if
-    do j = 1, maxngrid
-       recip_frac = matmul(transpose(old_lat_vec), recip_vector(j,:))/(two*pi)
-       recip_vector(j,:) = two*pi*matmul(transpose(lat_vec_inv), recip_frac)
-       xvec = recip_vector(j,1)/(two*pi)
-       yvec = recip_vector(j,2)/(two*pi)
-       zvec = recip_vector(j,3)/(two*pi)
-       r2 = xvec*xvec + yvec*yvec + zvec*zvec
-       if(j/=i0) hartree_factor(j) = one/r2 ! i0 notates gamma point
-    end do
+    call refresh_reciprocal_vectors(old_lat_vec)
     ! Calculate new atomic positions by preserving fractional coordinates
     do j = 1, ni_in_cell
        ! Calculate fractional coordinates in the *old* cell.  lat_vec_inv
@@ -5094,7 +5086,7 @@ contains
     use maxima_module, only: maxngrid
     use dimens, only: volume, grid_point_volume, &
          one_over_grid_point_volume, n_grid_x, n_grid_y, n_grid_z
-    use fft_module, only: recip_vector, hartree_factor, i0
+    use fft_module, only: refresh_reciprocal_vectors
     use DiagModule, only: kk, nkp
 
     implicit none
@@ -5130,15 +5122,7 @@ contains
           kk(:,i) = two*pi*matmul(transpose(lat_vec_inv),fractional)
        end do
     end if
-    do j = 1, maxngrid
-       fractional = matmul(transpose(old_lattice),recip_vector(j,:))/(two*pi)
-       recip_vector(j,:) = two*pi*matmul(transpose(lat_vec_inv),fractional)
-       xvec = recip_vector(j,1)/(two*pi)
-       yvec = recip_vector(j,2)/(two*pi)
-       zvec = recip_vector(j,3)/(two*pi)
-       r2 = xvec*xvec + yvec*yvec + zvec*zvec
-       if (j /= i0) hartree_factor(j) = one/r2
-    end do
+    call refresh_reciprocal_vectors(old_lattice)
 
     do j = 1, ni_in_cell
        fractional = matmul(old_lattice_inv, &
@@ -5180,7 +5164,7 @@ contains
                               one_over_grid_point_volume, n_grid_x, n_grid_y, &
                               n_grid_z
     use DiagModule,     only: kk, nkp
-    use fft_module,     only: recip_vector, hartree_factor, i0
+    use fft_module, only: refresh_reciprocal_vectors
     use density_module, only: density
 
     implicit none
@@ -5218,15 +5202,7 @@ contains
           kk(:,i) = two*pi*matmul(transpose(lat_vec_inv),fractional)
        end do
     end if
-    do j = 1, maxngrid
-       fractional = matmul(transpose(old_lattice),recip_vector(j,:))/(two*pi)
-       recip_vector(j,:) = two*pi*matmul(transpose(lat_vec_inv),fractional)
-       xvec = recip_vector(j,1)/(two*pi)
-       yvec = recip_vector(j,2)/(two*pi)
-       zvec = recip_vector(j,3)/(two*pi)
-       r2 = xvec*xvec + yvec*yvec + zvec*zvec
-       if (j /= i0) hartree_factor(j) = one/r2
-    end do
+    call refresh_reciprocal_vectors(old_lattice)
 
   end subroutine rescale_grids_and_density
   !!***

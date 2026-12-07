@@ -2496,7 +2496,7 @@ contains
     use dimens,             only: volume, grid_point_volume, &
                                   one_over_grid_point_volume, n_grid_x, &
                                   n_grid_y, n_grid_z
-    use fft_module,         only: recip_vector, hartree_factor, i0
+    use fft_module,         only: refresh_reciprocal_vectors
     use DiagModule,         only: kk, nkp
     use io_module,          only: return_prefix
 
@@ -2547,15 +2547,7 @@ contains
           kk(:,i) = two*pi*matmul(transpose(lat_vec_inv),fractional)
        end do
     end if
-    do j = 1, maxngrid
-       fractional = matmul(transpose(old_lattice),recip_vector(j,:))/(two*pi)
-       recip_vector(j,:) = two*pi*matmul(transpose(lat_vec_inv),fractional)
-       xvec = recip_vector(j,1)/(two*pi)
-       yvec = recip_vector(j,2)/(two*pi)
-       zvec = recip_vector(j,3)/(two*pi)
-       r2 = xvec*xvec + yvec*yvec + zvec*zvec
-       if(j/=i0) hartree_factor(j) = one/r2 ! i0 notates gamma point
-    end do
+    call refresh_reciprocal_vectors(old_lattice)
     if (inode == ionode .and. iprint_MD + min_layer > 1) then
       write(io_lun,'(6x,a,3f12.6)') "new cell dimensions:  ", cell_vec_len(1), cell_vec_len(2), &
                                  cell_vec_len(3)
