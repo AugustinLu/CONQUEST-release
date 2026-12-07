@@ -31,7 +31,9 @@ deps.obj: $(SRCS) system.make
 	$(ECHOSTR) "module datestamp" > datestamp.f90
 	$(ECHOSTR) "  implicit none" >> datestamp.f90
 	$(ECHOSTR) '  character(len=*), parameter :: datestr="'`date`'"' >> datestamp.f90
-	sed "s/BBB/"`git symbolic-ref HEAD | cut -b 12-`"/" $(COMMENT) | sed "s/RRR/"`git describe --tags`"/" >> datestamp.f90
+	branch_name="$$(git branch --show-current)"; \
+	version_name="$$(git describe --tags)"; \
+	sed -e "s|BBB|$$branch_name|" -e "s|RRR|$$version_name|" $(COMMENT) >> datestamp.f90
 	$(ECHOSTR) "end module datestamp" >> datestamp.f90
 	./makedeps deps.obj datestamp.f90 $^
 
