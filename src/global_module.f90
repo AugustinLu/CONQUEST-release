@@ -471,6 +471,26 @@ contains
          maxval(abs(lat_vec-axis_aligned_lattice)) > tolerance
   end function cell_requires_full_stress
 
+  real(double) function lattice_skew_condition()
+    ! max_i |a_i| * max_j |b_j|, with b_j the rows of A^-1 (reciprocal
+    ! vectors without 2 pi): the longest lattice vector divided by the
+    ! smallest face height.  It is about 1 for cubic and hexagonal cells and
+    ! grows with skew and aspect ratio.  It bounds the integer search box of
+    ! mic_vector and the conditioning of the block-distance projections.
+    integer :: i
+    real(double) :: longest_vector, largest_reciprocal
+
+    longest_vector = zero
+    largest_reciprocal = zero
+    do i = 1, 3
+       longest_vector = max(longest_vector, &
+            sqrt(dot_product(lat_vec(:,i), lat_vec(:,i))))
+       largest_reciprocal = max(largest_reciprocal, &
+            sqrt(dot_product(lat_vec_inv(i,:), lat_vec_inv(i,:))))
+    end do
+    lattice_skew_condition = longest_vector*largest_reciprocal
+  end function lattice_skew_condition
+
   logical function cell_has_nonorthogonal_vectors()
     real(double) :: scale, tolerance
     integer :: i, j
@@ -545,6 +565,19 @@ contains
        if (edge_norms(i) <= tiny(one)) return
        unit_edges(:,i) = edges(:,i)/edge_norms(i)
     end do
+    ! Interior test from the edge matrix itself.  Its conditioning is that of
+    ! the edges, whereas the Gram systems below square it; for a strongly
+    ! sheared block the Gram inverse can be rejected and the interior
+    ! (zero-distance) case would otherwise be missed.
+    call invert_3x3(edges, gram_inverse, determinant, valid)
+    if (valid) then
+       coefficients = matmul(gram_inverse, point - origin)
+       if (all(coefficients >= -tolerance) .and. &
+            all(coefficients <= one + tolerance)) then
+          point_parallelepiped_distance_sq = zero
+          return
+       end if
+    end if
     do state3 = -1, 1
        do state2 = -1, 1
           do state1 = -1, 1

@@ -193,7 +193,8 @@ contains
          flag_MDcontinue, flag_SFcoeffReuse,    &
          flag_exx, flag_full_stress, cell_requires_full_stress, &
          flag_opt_cell, optcell_method, cell_constraint_flag, &
-         cell_has_nonorthogonal_vectors
+         cell_has_nonorthogonal_vectors, flag_stress, flag_variable_cell, &
+         lattice_skew_condition
     use exx_types,     only: exx_gto, exx_gto_poisson
     !use read_gto_info, only: read_gto
     use read_gto_info, only: read_gto_new
@@ -224,7 +225,8 @@ contains
     use multisiteSF_module,     only: flag_LFD_ReadTVEC, &
          flag_MSSF_nonminimal, &   !nonmin_mssf
          MSSF_nonminimal_species   !nonmin_mssf
-    use md_control,             only: md_position_file
+    use md_control,             only: md_position_file, md_ensemble, &
+         md_cell_constraint
     use move_atoms,             only: cg_line_min, safe, backtrack
     use pao_format
     use XC,                     only: flag_functional_type, flag_different_functional
@@ -338,10 +340,44 @@ contains
     else
        call read_atomic_positions(md_position_file)
     end if
+    ! Conditioning policy for general lattices.  Exact minimum-image and
+    ! block-distance searches cost and lose accuracy with the ratio of the
+    ! longest lattice vector to the smallest face height; any physical cell
+    ! can be given in a reduced (e.g. Niggli) basis with a small ratio.
+    if (lattice_skew_condition() > 1.0e4_double) then
+       call cq_abort("Lattice is too ill-conditioned (longest vector / smallest "// &
+            "face height); use a reduced (e.g. Niggli) cell: ", lattice_skew_condition())
+    else if (lattice_skew_condition() > 1.0e2_double) then
+       call cq_warn(sub_name, "Strongly skewed or elongated lattice (longest vector / "// &
+            "smallest face height); a reduced cell is cheaper and more accurate: ", &
+            lattice_skew_condition())
+    end if
     if (.not. flag_full_stress .and. cell_requires_full_stress()) then
        flag_full_stress = .true.
        call cq_warn(sub_name, &
             "General lattice requires the full stress tensor; enabling AtomMove.FullStress")
+    end if
+    ! A variable cell is driven by the stress.  With AtomMove.CalcStress F
+    ! the stress is zero, so a cell relaxation at zero pressure reports
+    ! convergence at the starting cell and NPT is driven only by P_ext and
+    ! the kinetic stress.
+    if (flag_variable_cell .and. .not. flag_stress) then
+       flag_stress = .true.
+       call cq_warn(sub_name, &
+            "Variable-cell runs (AtomMove.OptCell or NPT MD) need the stress; "// &
+            "enabling AtomMove.CalcStress")
+    end if
+    ! The full and xy PR barostats integrate off-diagonal cell components,
+    ! so they need the shear stress even when the starting cell is
+    ! Cartesian-aligned (shear develops during the run).
+    if (flag_variable_cell .and. .not. flag_full_stress .and. &
+         leqi(md_ensemble, 'npt') .and. &
+         (leqi(md_cell_constraint, 'full') .or. &
+         leqi(md_cell_constraint, 'xy'))) then
+       flag_full_stress = .true.
+       call cq_warn(sub_name, &
+            "MD.CellConstraint full or xy needs the full stress tensor; "// &
+            "enabling AtomMove.FullStress")
     end if
     if (flag_opt_cell .and. &
          (optcell_method == 1 .or. optcell_method == 2) .and. &
