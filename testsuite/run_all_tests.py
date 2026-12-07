@@ -346,6 +346,14 @@ def git_value(*args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
 
+def export_marker() -> str | None:
+    """Contents of ROOT/COMMIT, the revision note of a tree exported without .git."""
+    try:
+        return (ROOT / "COMMIT").read_text(errors="replace").strip() or None
+    except OSError:
+        return None
+
+
 def pdf_report(summary: dict[str, Any], destination: Path) -> None:
     try:
         from reportlab.lib import colors
@@ -766,6 +774,7 @@ def main() -> int:
             "branch": git_value("branch", "--show-current"),
             "commit": git_value("rev-parse", "--short=12", "HEAD"),
             "describe": git_value("describe", "--tags", "--always", "--dirty"),
+            "export_marker": export_marker(),
         },
         "host": os.uname().nodename,
         "python": sys.version.split()[0],
