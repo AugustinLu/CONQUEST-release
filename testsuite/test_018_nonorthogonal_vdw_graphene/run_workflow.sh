@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# run_all_tests: require-ranks
 set -euo pipefail
 # run_all_tests: atoms-per-rank 1
 # Two-atom graphene must run on two ranks: the vdW-DF energy once depended

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# run_all_tests: atoms-per-rank 1
+# run_all_tests: require-ranks
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

@@ -97,6 +97,7 @@ def discover_atom_counts(test_dir: Path) -> list[int]:
 
 DEFAULT_ATOMS_PER_RANK = 3
 ATOMS_PER_RANK_PATTERN = re.compile(r"run_all_tests:\s*atoms-per-rank\s+(\d+)")
+REQUIRE_RANKS_PATTERN = re.compile(r"run_all_tests:\s*require-ranks\b")
 
 
 def rank_limit(atom_count: int | None, maximum: int,
@@ -121,6 +122,22 @@ def workflow_atoms_per_rank(command: list[str]) -> int:
         return DEFAULT_ATOMS_PER_RANK
     match = ATOMS_PER_RANK_PATTERN.search(source)
     return max(1, int(match.group(1))) if match else DEFAULT_ATOMS_PER_RANK
+
+
+def workflow_requires_ranks(command: list[str]) -> bool:
+    """True when a workflow declares `# run_all_tests: require-ranks`.
+
+    Such a workflow compares results across MPI rank counts, so a launch
+    whose rank count the harness had to reduce leaves it without the
+    coverage it claims; the test is then reported INCOMPLETE, not PASS.
+    """
+    if len(command) < 2:
+        return False
+    try:
+        source = Path(command[1]).read_text(errors="replace")
+    except OSError:
+        return False
+    return bool(REQUIRE_RANKS_PATTERN.search(source))
 
 
 def canonical_entrypoint(test_dir: Path, number: int) -> tuple[str, list[str]]:
@@ -680,6 +697,17 @@ def main() -> int:
 
         guard_records = read_guard_records(mpi_log, name)
         ranks_used = sorted({int(item["used"]) for item in guard_records})
+        rank_downgrades = [
+            {"requested": int(item["requested"]), "used": int(item["used"])}
+            for item in guard_records
+            if item.get("requested") is not None
+            and int(item["used"]) < int(item["requested"])
+        ]
+        if rank_downgrades:
+            print(f"WARNING: {name}: {len(rank_downgrades)} MPI launch(es) ran on fewer "
+                  "ranks than requested", flush=True)
+            if status == "PASS" and workflow_requires_ranks(command):
+                status = "INCOMPLETE"
         highlights = extract_highlights(
             [log_path, test_dir / "Conquest_out"], limit=8
         )
@@ -695,6 +723,7 @@ def main() -> int:
             "workflow_rank_cap": workflow_max,
             "mpi_ranks_used": ranks_used,
             "mpi_invocations": len(guard_records),
+            "mpi_rank_downgrades": rank_downgrades,
             "entrypoint": entrypoint,
             "log": str(log_path),
             "highlights": highlights,
