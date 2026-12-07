@@ -92,6 +92,9 @@ module io_module
   implicit none
 
   logical           :: pdb_format, append_coords, pdb_output 
+  ! True when the coordinate file's lattice is not orthorhombic and
+  ! axis-aligned; only jobs that do not use the real-space cell may run.
+  logical           :: flag_general_lattice = .false.
   character(len=1)  :: pdb_altloc
   character(len=80) :: pdb_template
 
@@ -414,25 +417,21 @@ second:   do
           if(iprint_init>2) write(io_lun,'(10x,a40,a20)') 'Entering read_atomic_positions; reading ', filename
           call io_assign(lun)
           open(unit=lun,file=filename,status='old')
-          ! Read supercell vectors.  PostProcessCQ supports only
-          ! orthorhombic, axis-aligned cells: refuse a general lattice instead
-          ! of silently keeping the diagonal (e.g. primitive FCC has a zero
-          ! diagonal and a finite volume).
+          ! Read supercell vectors.  PostProcessCQ handles only orthorhombic,
+          ! axis-aligned cells in real space: keep the diagonal, but record a
+          ! general lattice (e.g. primitive FCC has a zero diagonal) so that
+          ! jobs which use the cell geometry can refuse it (read_input).
           read(lun,*) r_super_x, x, y
           if (abs(x) + abs(y) > 1.0e-8_double*max(abs(r_super_x),1.0_double)) &
-               call cq_abort("PostProcessCQ supports only orthorhombic, axis-aligned cells; "// &
-               "first lattice vector has off-diagonal components")
+               flag_general_lattice = .true.
           read(lun,*) x,r_super_y, y
           if (abs(x) + abs(y) > 1.0e-8_double*max(abs(r_super_y),1.0_double)) &
-               call cq_abort("PostProcessCQ supports only orthorhombic, axis-aligned cells; "// &
-               "second lattice vector has off-diagonal components")
+               flag_general_lattice = .true.
           read(lun,*) x,y,r_super_z
           if (abs(x) + abs(y) > 1.0e-8_double*max(abs(r_super_z),1.0_double)) &
-               call cq_abort("PostProcessCQ supports only orthorhombic, axis-aligned cells; "// &
-               "third lattice vector has off-diagonal components")
+               flag_general_lattice = .true.
           if (r_super_x <= 0.0_double .or. r_super_y <= 0.0_double .or. &
-               r_super_z <= 0.0_double) &
-               call cq_abort("PostProcessCQ needs positive, axis-aligned lattice vectors")
+               r_super_z <= 0.0_double) flag_general_lattice = .true.
           read(lun,*) ni_in_cell
          !2010.06.25 TM (Angstrom Units in coords file, but not pdb)
           if(dist_units == ang) then

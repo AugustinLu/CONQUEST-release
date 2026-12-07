@@ -15,7 +15,8 @@ contains
     use local
     use input_module
     use numbers
-    use io_module, ONLY: pdb_format, pdb_template, read_atomic_positions, flag_MatrixFile_BinaryFormat
+    use io_module, ONLY: pdb_format, pdb_template, read_atomic_positions, flag_MatrixFile_BinaryFormat, &
+         flag_general_lattice
     use dimens, ONLY: r_super_x, r_super_y, r_super_z, GridCutoff
     use species_module, ONLY: n_species, species_label, species_file, mass, type_species, charge, nsf_species,&
          species_from_files
@@ -434,6 +435,21 @@ contains
        end if
     end do
     call setup_pseudo_info ! Get atomic number of species
+    ! PostProcessCQ builds real-space grids, wrapping and neighbour searches
+    ! from the diagonal of the lattice only.  DOS, pDOS and band-structure
+    ! jobs read eigenvalues and coefficients and do not use the cell.
+    if (flag_general_lattice) then
+       if (i_job <= 5) &
+            call cq_abort("This PostProcessCQ job needs an orthorhombic, axis-aligned "// &
+            "cell; the coordinate file has a general lattice")
+       if (i_job == 7) then
+          if (flag_rotate_pdos .and. flag_rotate_pdos_mode == 2) &
+               call cq_abort("pDOS rotation from neighbours needs an orthorhombic, "// &
+               "axis-aligned cell; the coordinate file has a general lattice")
+       end if
+       write(*,'(2x,a)') "Note: general (non-orthorhombic) lattice; "// &
+            "the cell is not used by this job"
+    end if
     call io_close(fdf_out)
     return
   end subroutine read_input
