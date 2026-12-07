@@ -396,10 +396,12 @@ second:   do
                        10x,'a = ',f9.5,' b = ',f9.5,' c = ',f9.5,' a.u.')
              end select
           end do second
-          ! Wrap coordinates
+          ! Wrap coordinates along the Cartesian axes; a general lattice is
+          ! left unwrapped (only jobs that do not use the cell may proceed)
           cell(1) = r_super_x
           cell(2) = r_super_y
           cell(3) = r_super_z
+          if (.not. flag_general_lattice) then
           do i = 1, ni_in_cell
              do j = 1, 3
                 ! Introduce shift_in_bohr: (small shift for fractional coordinates may 
@@ -417,6 +419,7 @@ second:   do
                       atom_coord(j,i) - floor((atom_coord(j,i)+shift_in_bohr)/cell(j)) * cell(j)
              end do
           end do
+          end if
           call io_close(lun)
        else
           if(iprint_init>2) write(io_lun,'(10x,a40,a20)') 'Entering read_atomic_positions; reading ', filename
@@ -474,10 +477,12 @@ second:   do
                 ! Moved here so that distances are corrected *before* wrapping below
                 if(dist_units == ang) atom_coord(:,i)=atom_coord(:,i)*AngToBohr
              end if
-             ! Wrap coordinates
+             ! Wrap coordinates along the Cartesian axes.  A general lattice may
+             ! have zero diagonal entries (primitive FCC): leave it unwrapped.
              cell(1) = r_super_x
              cell(2) = r_super_y
              cell(3) = r_super_z
+             if (.not. flag_general_lattice) then
              do j = 1, 3
                 ! Introduce shift_in_bohr: (small shift for fractional coordinates may
                 ! cause a problem for very large systems.)
@@ -493,6 +498,7 @@ second:   do
                    atom_coord(j,i) = &
                       atom_coord(j,i) - floor((atom_coord(j,i)+shift_in_bohr)/cell(j)) * cell(j)
              end do
+             end if
              flag_move_atom(1,i) = movex
              flag_move_atom(2,i) = movey
              flag_move_atom(3,i) = movez
@@ -507,6 +513,8 @@ second:   do
        end if pdb
     end if
     call gcopy(ni_in_cell)
+    ! Every rank applies the general-lattice guard in read_input
+    call gcopy(flag_general_lattice)
     if(inode/=ionode) &
          allocate(flag_move_atom(3,ni_in_cell), atom_coord(3,ni_in_cell),&
                   species_glob(ni_in_cell), STAT=stat)
