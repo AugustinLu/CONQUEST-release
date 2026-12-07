@@ -1036,8 +1036,11 @@ contains
             write(io_lun,fmt='(4x,"Placing discontinuity at z=",f12.5,&
             &" a0 where density is ",f12.5)') dipole_correction_location, min_dens
     else
-       ! discontinuity stored as fractional
-       min_dens_loc = 1 + floor(discontinuity_location*n_grid_norm)
+       ! discontinuity stored as fractional.  The location is periodic, so
+       ! 1.0 is the same plane as 0.0; wrapping keeps the index in
+       ! 1..n_grid_norm (floor(1.0*n)+1 would read one past the profile).
+       min_dens_loc = 1 + modulo(floor(discontinuity_location*n_grid_norm), &
+            n_grid_norm)
        dipole_correction_location = real(min_dens_loc-1,double)*grid_spacing_norm
        ! Location of dipole correction in fractional coordinates
        dcl_frac = real(min_dens_loc-1,double)/real(n_grid_norm,double)

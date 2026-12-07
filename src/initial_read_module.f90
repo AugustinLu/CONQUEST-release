@@ -1801,7 +1801,11 @@ contains
     flag_surface_dipole_correction = fdf_boolean('SC.SurfaceDipoleCorrection',.false.)
     flag_output_average_potential  = fdf_boolean('SC.OutputAveragePotential',.false.)
     if(flag_surface_dipole_correction) discontinuity_location = fdf_double('SC.DiscontinuityLocation',-one)
-    if(discontinuity_location>one) call cq_abort("Discontinuity location must be fractional: ",&
+    ! Negative values select the automatic (minimum-density) location;
+    ! explicit values are fractional positions along the surface normal.
+    if(discontinuity_location /= discontinuity_location .or. &
+         discontinuity_location>one) &
+         call cq_abort("Discontinuity location must be fractional: ",&
          discontinuity_location)
     tmp = fdf_string(1,'SC.SurfaceNormal','z')
     if(leqi(tmp,'x')) then
