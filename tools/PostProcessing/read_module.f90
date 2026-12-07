@@ -95,6 +95,38 @@ contains
     flag_MatrixFile_BinaryFormat = fdf_boolean('IO.MatrixFile.BinaryFormat', .true.)
     ! Number of species
     n_species = fdf_integer('General.NumberOfSpecies',1)
+    ! Species labels are needed before the positions: the PDB reader matches
+    ! atom names against species_label.
+    call allocate_species_vars
+    ps_type = fdf_string(5,'General.PseudopotentialType','haman')
+    if(leqi(ps_type,'siest')) then
+       pseudo_type = SIESTA
+    else if(leqi(ps_type,'plato').OR.leqi(ps_type,'haman')) then
+       pseudo_type = ABINIT
+    else
+       pseudo_type = OLDPS
+    endif
+    species_from_files = fdf_boolean('General.PAOFromFiles',.false.)
+    if(fdf_block('ChemicalSpeciesLabel')) then
+       if(1+block_end-block_start<n_species) &
+            call cq_abort("Too few species in ChemicalSpeciesLabel: ",&
+            1+block_end-block_start,n_species)
+       do i=1,n_species
+          ! **<lat>** Added the optional filename
+          if ( species_from_files ) then
+             read (unit=input_array(block_start+i-1),fmt=*) &
+                  j, mass(j),       &
+                  species_label(j), &
+                  species_file(j)
+          else
+             read (unit=input_array(block_start+i-1),fmt=*) &
+                  j, mass(j),       &
+                  species_label(j)
+          end if
+          type_species(j)=j
+       end do
+       call fdf_endblock
+    end if
     ! And read the positions
     call read_atomic_positions(trim(proc_coords))
     flag_Multisite = fdf_boolean('Basis.MultisiteSF', .false.)
@@ -396,37 +428,6 @@ contains
           end if ! pDOS mode
        end if ! if rotate PDOS
     end if ! i_job 7
-    ! Now read PS files for atomic information
-    call allocate_species_vars
-    ps_type = fdf_string(5,'General.PseudopotentialType','haman')
-    if(leqi(ps_type,'siest')) then
-       pseudo_type = SIESTA
-    else if(leqi(ps_type,'plato').OR.leqi(ps_type,'haman')) then
-       pseudo_type = ABINIT
-    else
-       pseudo_type = OLDPS
-    endif
-    species_from_files = fdf_boolean('General.PAOFromFiles',.false.)
-    if(fdf_block('ChemicalSpeciesLabel')) then
-       if(1+block_end-block_start<n_species) &
-            call cq_abort("Too few species in ChemicalSpeciesLabel: ",&
-            1+block_end-block_start,n_species)
-       do i=1,n_species
-          ! **<lat>** Added the optional filename
-          if ( species_from_files ) then
-             read (unit=input_array(block_start+i-1),fmt=*) &
-                  j, mass(j),       &
-                  species_label(j), &
-                  species_file(j)
-          else
-             read (unit=input_array(block_start+i-1),fmt=*) &
-                  j, mass(j),       &
-                  species_label(j)
-          end if
-          type_species(j)=j
-       end do
-       call fdf_endblock
-    end if
     do i=1,n_species
        if(fdf_block(species_label(i))) then
           charge(i)        = fdf_double ('Atom.ValenceCharge',zero)
