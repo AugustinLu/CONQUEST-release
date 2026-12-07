@@ -1613,6 +1613,7 @@ contains
     use force_module, only: force, stress
     use store_matrix, only: dump_pos_and_matrices
     use io_module, only: return_prefix
+    use GenBlas, only: syev
 
     implicit none
 
@@ -1628,6 +1629,17 @@ contains
     real(double) :: h0, h3, e3, c1
     real(double) :: start_lattice(3,3)
     real(double) :: effective_stress(3,3)
+    real(double) :: eigenvectors(3,3), strain_eigenvalues(3)
+    real(double) :: max_strain_eigenvalue, min_strain_eigenvalue
+    integer :: info
+    ! Largest principal strain of one trial step, and the smallest principal
+    ! stretch 1 + alpha*lambda a trial may have.  The first trial uses a
+    ! linear stress/strain estimate with a fixed reference modulus, which is
+    ! unreliable far from equilibrium; without a bound a large residual
+    ! stress gives a trial cell with negative stretches (and possibly a
+    ! positive determinant after crossing a singular cell).
+    real(double), parameter :: max_trial_strain = 0.1_double
+    real(double), parameter :: min_trial_stretch = 0.5_double
     character(len=20) :: subname = "back_lm_lattice: "
     character(len=120) :: prefix
 
@@ -1653,6 +1665,21 @@ contains
     if (grad_f_dot_p >= zero) &
          call cq_abort("backtrack_linemin_lattice: direction is not downhill")
 
+    ! Principal strains of the (symmetric) search direction.  The trial
+    ! deformation I + alpha*D has eigenvalues 1 + alpha*lambda_i.
+    eigenvectors = half*(direction + transpose(direction))
+    call syev('U', 3, eigenvectors, 3, strain_eigenvalues, info)
+    if (info /= 0) &
+         call cq_abort("backtrack_linemin_lattice: strain eigensolver failed", info)
+    max_strain_eigenvalue = maxval(abs(strain_eigenvalues))
+    min_strain_eigenvalue = minval(strain_eigenvalues)
+    if (alpha*max_strain_eigenvalue > max_trial_strain) then
+       alpha = max_trial_strain/max_strain_eigenvalue
+       if (inode == ionode .and. iprint_MD + min_layer > 0) &
+            write(io_lun,fmt='(4x,a,f12.8)') trim(prefix)// &
+            " initial step limited by maximum trial strain; alpha = ", alpha
+    end if
+
     if (inode == ionode .and. iprint_MD + min_layer > 0) &
          write(io_lun,fmt='(4x,a,f16.6," ",a2)') &
          trim(prefix)//" initial enthalpy is ", &
@@ -1661,6 +1688,12 @@ contains
     done = .false.
     do while ((.not.done) .and. iter < max_back_iters)
        iter = iter + 1
+       ! Check admissibility before any lattice-dependent state changes.
+       ! With the strain bound above this only matters for a later trial
+       ! whose step grew through the interpolation formula; shrink it.
+       do while (one + alpha*min_strain_eigenvalue < min_trial_stretch)
+          alpha = half*alpha
+       end do
        call update_lattice_vectors(start_lattice,direction,alpha)
        if (flag_SFcoeffReuse) then
           call update_pos_and_matrices(updateSFcoeff)

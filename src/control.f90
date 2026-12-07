@@ -3116,7 +3116,7 @@ contains
     use move_atoms,    only: safemin_cell, enthalpy, enthalpy_tolerance, &
          backtrack_linemin_cell, backtrack_linemin_lattice, &
          adapt_backtrack, backtrack, safe, cg_line_min, cell_length_gradient
-    use GenComms,      only: gsum, myid, inode, ionode
+    use GenComms,      only: gsum, myid, inode, ionode, cq_warn
     use GenBlas,       only: dot
     use force_module,  only: stress, tot_force
     use io_module,     only: write_atomic_positions, pdb_template, &
@@ -3292,9 +3292,19 @@ contains
                   lattice_step_accepted)
              if (.not.lattice_step_accepted) then
                 done = .true.
-                if (inode == ionode) write(io_lun,fmt='(4x,a)') &
-                     trim(prefix)// &
-                     " stopping: full-lattice energy change is below numerical resolution"
+                ! Distinguish stagnation at a converged cell from a stop
+                ! with a residual stress still above tolerance.
+                call cell_max_stress(press,full_lattice_relax,max_stress)
+                if (max_stress < stress_target) then
+                   if (inode == ionode) write(io_lun,fmt='(4x,a)') &
+                        trim(prefix)// &
+                        " stopping: full-lattice energy change is below numerical resolution"
+                else
+                   call cq_warn(subname, &
+                        "Full-lattice relaxation stopped without a resolvable downhill "// &
+                        "step; residual stress (GPa) is above AtomMove.StressTolerance", &
+                        max_stress*HaBohr3ToGPa)
+                end if
              end if
           else
              cg(1) = search_dir_x
