@@ -30,7 +30,8 @@ def sampled_gap(path: Path, occupied_band: int) -> float:
     conduction_min = math.inf
     for line in path.read_text(errors="replace").splitlines():
         fields = line.split()
-        if len(fields) != 2 or not fields[0].isdigit():
+        # Eigenvalue lines are "band eigenvalue", and since develop 958f3949 also an occupancy.
+        if len(fields) not in (2, 3) or not fields[0].isdigit():
             continue
         band = int(fields[0])
         eigenvalue = number(fields[1])
