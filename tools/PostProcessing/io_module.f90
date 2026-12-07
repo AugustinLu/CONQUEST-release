@@ -382,6 +382,11 @@ second:   do
                 r_super_x = AngToBohr * r_super_x
                 r_super_y = AngToBohr * r_super_y
                 r_super_z = AngToBohr * r_super_z
+                ! Only the lengths are used below (orthorhombic, axis-aligned
+                ! cell); record non-right angles so that jobs which use the
+                ! cell geometry refuse it (read_input).
+                if (any(abs(angle - 90.0_double) > 0.005_double)) &
+                     flag_general_lattice = .true.
                 ! The following write statement is also in
                 ! initial_read_module, but I think it's better to have
                 ! it (also) here, because then the cell size will be

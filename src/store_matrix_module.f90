@@ -1134,6 +1134,17 @@ contains
          lattice_change = sqrt(sum((lat_vec-InfoGlob%lat_vec)**2))
     if(rms_change > small_change .and. inode == ionode) &
          write(io_lun,fmt='(4x,a,3f20.10)') 'WARNING!! Big change of the cell', scale_x, scale_y,scale_z
+    ! Older InfoGlobal files store only the three lengths, so a change of
+    ! cell angles (e.g. a shear at equal lengths) cannot be detected and
+    ! would be taken as atomic displacement.  Say so whenever such a file is
+    ! used, whichever branch is taken below.
+    if (.not. InfoGlob%lat_vec_valid) then
+       if (.not. legacy_lattice_warning_issued .and. inode == ionode) &
+            write(io_lun,fmt='(4x,a)') 'WARNING!! InfoGlobal file has no '// &
+            'full lattice (older format); a change of cell angles cannot be '// &
+            'detected and is assumed absent for matrix reuse'
+       legacy_lattice_warning_issued = .true.
+    end if
 
     if(rms_change < very_small .and. lattice_change < very_small) then
        do ig = 1, ni_in_cell
@@ -1148,11 +1159,7 @@ contains
        else
           ! Older InfoGlobal files store only lengths: assume the old
           ! vectors were parallel to the current ones (exact only when the
-          ! cell angles have not changed).
-          if (.not. legacy_lattice_warning_issued .and. inode == ionode) &
-               write(io_lun,fmt='(4x,a)') 'WARNING!! InfoGlobal file has no '// &
-               'full lattice; assuming unchanged cell angles for matrix reuse'
-          legacy_lattice_warning_issued = .true.
+          ! cell angles have not changed; warned above).
           old_lat_vec(:,1) = lat_vec(:,1)/scale_x
           old_lat_vec(:,2) = lat_vec(:,2)/scale_y
           old_lat_vec(:,3) = lat_vec(:,3)/scale_z
