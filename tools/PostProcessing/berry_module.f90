@@ -212,6 +212,9 @@ contains
        mem_psi = 16.0_double*(four*real(nb_sf,double)*real(nmax,double) + real(nmax,double)**2)/1.0e6_double
     end if
     mem_base = mem_psi + mem_coef
+    ! Do the coefficients belong to these atomic positions?  (analytic: below,
+    ! with the matrices built for the phases)
+    if(berry_overlap/='analytic') call check_orthonormality(cell, mem_coef, nocc)
     write(*,fmt='(4x,"Memory estimate: wavefunctions or coefficient work arrays ",f10.1, &
          &" MB, coefficients ",f10.1," MB")') mem_psi, mem_coef
     if(berry_max_mem_mb>zero .and. mem_base>berry_max_mem_mb) call cq_abort( &
@@ -248,6 +251,7 @@ contains
           else
              call build_pair_matrices_analytic(cell, mem_base)
           end if
+          call check_orthonormality(cell, mem_base, nocc)
        else
           call build_pair_matrices(berry_overlap=='matrix', berry_overlap=='expand', cell, gpv, mem_base)
        end if
@@ -376,14 +380,15 @@ contains
   ! -----------------------------------------------------------
   !
   ! Number of occupied bands per spin; checks that the system is an insulator
-  ! with the same occupation at every k-point, and that the coefficients of
-  ! all occupied bands were written out by CONQUEST.
+  ! with the same occupation at every k-point (from the Fermi level, and from
+  ! the occupations in eigenvalues.dat), and that the coefficients of all
+  ! occupied bands were written out by CONQUEST.
   !
   subroutine find_occupied_bands(nocc)
 
     use numbers
-    use local, only: nkp, efermi, eigenvalues, n_bands_total, band_active_kp, band_full_to_active, &
-         berry_nocc_in, berry_net_charge
+    use local, only: nkp, efermi, eigenvalues, occupations, n_bands_total, band_active_kp, &
+         band_full_to_active, berry_nocc_in, berry_net_charge, occ_missing
     use global_module, only: nspin, ni_in_cell, species_glob
     use species_module, only: charge
     use units, only: HaToeV
@@ -393,8 +398,12 @@ contains
 
     integer, dimension(2), intent(out) :: nocc
 
+    ! Largest occupation error accepted; smaller ones visible in the four
+    ! decimals of eigenvalues.dat give a warning
+    real(double), parameter :: occ_tol = 0.01_double, occ_warn = 5.0e-5_double
     integer :: i_spin, i_kp, i_band, n, n_vary
-    real(double) :: n_elec, homo, lumo
+    integer, dimension(2) :: where_worst
+    real(double) :: n_elec, homo, lumo, target_occ, dev, worst
     character(len=*), parameter :: sub_name = "find_occupied_bands"
 
     nocc = 0
@@ -446,6 +455,33 @@ contains
        else
           write(*,fmt='(4x,"Spin ",i1,": ",i6," occupied bands; HOMO ",f12.6," Ha")') &
                i_spin, nocc(i_spin), homo
+       end if
+       ! Occupations of the SCF (smearing): the Berry phase takes the first nocc
+       ! bands as full and the others as empty
+       worst = zero
+       where_worst = 0
+       do i_kp = 1, nkp
+          do i_band = 1, n_bands_total
+             target_occ = zero
+             if(i_band<=nocc(i_spin)) target_occ = one
+             dev = abs(occupations(i_band,i_kp,i_spin) - target_occ)
+             if(occupations(i_band,i_kp,i_spin)/=occ_missing .and. dev>worst) then
+                worst = dev
+                where_worst = (/i_kp, i_band/)
+             end if
+          end do
+       end do
+       if(any(occupations(:,:,i_spin)==occ_missing)) call cq_warn(sub_name, &
+            "No occupations in eigenvalues.dat for some bands: fractional occupation not checked there. Spin ", i_spin)
+       if(worst>occ_warn) then
+          write(*,fmt='(4x,"Spin ",i1,": occupations differ from 1 (occupied) or 0 (empty) by up to ",f8.4, &
+               &" at k-point ",i6," band ",i6)') i_spin, worst, where_worst
+          if(worst>occ_tol .and. berry_nocc_in(i_spin)==0) call cq_abort("Berry phase: fractional "// &
+               "occupations in eigenvalues.dat: the bands taken as occupied are not those of the SCF "// &
+               "(smearing too large for the gap, or a metal; Process.BerryNumOccupied overrides). "// &
+               "Largest error, limit ", worst, occ_tol)
+          call cq_warn(sub_name, "Fractional occupations in eigenvalues.dat: the SCF density is not that "// &
+               "of the occupied bands used here; check the smearing and the gap. Largest error ", worst)
        end if
        ! Coefficients present?
        do i_band = 1, nocc(i_spin)
@@ -1771,7 +1807,106 @@ contains
   end subroutine coef_matrix
 
   ! -----------------------------------------------------------
+  ! Subroutine check_orthonormality
+  ! -----------------------------------------------------------
+  !
+  ! The occupied bands must be orthonormal, C^H S(k) C = 1, with the overlap
+  ! matrix S of the atomic positions and PAOs read here.  Coefficients from a
+  ! run with other positions are not, although their eigenvalues can agree
+  ! with eigenvalues.dat (files of the two runs mixed up together, or
+  ! structures related by symmetry, such as +/- displacements from a centre of
+  ! inversion).  S is the two-centre (analytic) one, so the test does not
+  ! depend on the real-space grid.  Every k-point in the files is tested; the
+  ! job stops above Process.BerryOrthoTolerance.  Files from a run with the
+  ! same positions and PAOs but other settings are not detected here.
+  !
+  subroutine check_orthonormality(cell, mem_base, nocc)
+
+    use numbers
+    use local, only: nkp, berry_ortho_tol
+    use global_module, only: nspin
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    real(double), dimension(3), intent(in) :: cell
+    real(double), intent(in) :: mem_base
+    integer, dimension(2), intent(in) :: nocc
+
+    integer :: i, i_spin, i_kp, n, stat
+    integer, dimension(2) :: where_worst
+    logical :: built_here
+    real(double) :: dev, worst
+    real(double), dimension(3) :: kvec, no_step
+    complex(double_cplx), allocatable, dimension(:,:) :: C, M
+
+    built_here = .not.allocated(Sblk)
+    if(built_here) then
+       write(*,fmt='(4x,"Overlap matrix for the orthonormality check:")')
+       call build_pair_matrices_analytic(cell, mem_base)
+    end if
+    no_step = zero
+    worst = zero
+    where_worst = 1
+    do i_spin = 1, nspin
+       n = nocc(i_spin)
+       allocate(C(nb,n), M(n,n), STAT=stat)
+       if(stat/=0) call cq_abort("Berry phase: cannot allocate the orthonormality check ", nb, n)
+       do i_kp = 1, nkp
+          call coef_matrix(i_kp, .false., i_spin, n, C, kvec)
+          ! With no step in k the first-order expansion is the overlap itself
+          call link_matrix(C, kvec, C, kvec, no_step, 1, n, .true., M)
+          do i = 1, n
+             M(i,i) = M(i,i) - cmplx(one,zero,double_cplx)
+          end do
+          dev = maxval(abs(M))
+          if(dev>worst) then
+             worst = dev
+             where_worst = (/i_spin, i_kp/)
+          end if
+       end do
+       deallocate(C, M)
+    end do
+    if(built_here) call free_pair_blocks
+    write(*,fmt='(4x,"Orthonormality of the occupied bands: max|C^H S C - 1| ",es10.3, &
+         &" (spin ",i1,", k-point ",i6,"; limit ",es10.3,")")') worst, where_worst, berry_ortho_tol
+    if(worst>berry_ortho_tol) call cq_abort("Berry phase: the occupied bands are not orthonormal: "// &
+         "Process*WF.dat and the atomic positions or PAOs read here are not from the same run "// &
+         "(max|C^H S C - 1|, Process.BerryOrthoTolerance) ", worst, berry_ortho_tol)
+    return
+  end subroutine check_orthonormality
+
+  ! -----------------------------------------------------------
   ! Subroutine matrix_overlap_phase
+  ! -----------------------------------------------------------
+  !
+  ! arg det M and ln|det M| of the matrix M of link_matrix
+  !
+  subroutine matrix_overlap_phase(C1, k1, C2, k2, dk, alpha, n, expand, arg, logabs)
+
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    complex(double_cplx), dimension(:,:), intent(in) :: C1, C2
+    real(double), dimension(3), intent(in) :: k1, k2, dk
+    integer, intent(in) :: alpha, n
+    logical, intent(in) :: expand
+    real(double), intent(out) :: arg, logabs
+
+    integer :: stat
+    complex(double_cplx), allocatable, dimension(:,:) :: Mk
+
+    allocate(Mk(n,n), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the link matrices ", nb, n)
+    call link_matrix(C1, k1, C2, k2, dk, alpha, n, expand, Mk)
+    call det_phase(Mk, n, arg, logabs)
+    deallocate(Mk)
+    return
+  end subroutine matrix_overlap_phase
+
+  ! -----------------------------------------------------------
+  ! Subroutine link_matrix
   ! -----------------------------------------------------------
   !
   ! M = C1^H A C2 with, for Bloch vectors k1 and k2 of the coefficients and
@@ -1781,9 +1916,8 @@ contains
   ! where E = <phi_a|exp(-i dk.(r-R_m))|phi_bL> (matrix) or its first-order
   ! expansion S - i dk.(X - d S/2), d = tau_b + L - tau_a, as in Eq. (85) of
   ! Soler et al., J. Phys.: Condens. Matter 14, 2745 (2002) (expand).
-  ! Returns arg det M and ln|det M|.
   !
-  subroutine matrix_overlap_phase(C1, k1, C2, k2, dk, alpha, n, expand, arg, logabs)
+  subroutine link_matrix(C1, k1, C2, k2, dk, alpha, n, expand, Mk)
 
     use numbers
     use dimens, only: r_super_x, r_super_y, r_super_z
@@ -1796,17 +1930,17 @@ contains
     real(double), dimension(3), intent(in) :: k1, k2, dk
     integer, intent(in) :: alpha, n
     logical, intent(in) :: expand
-    real(double), intent(out) :: arg, logabs
+    complex(double_cplx), dimension(n,n), intent(out) :: Mk
 
     integer :: a, b, id, i1, i2, j1, o, na, nbb, mu, stat
     real(double), dimension(3) :: cell, kb, d
     real(double) :: t
     complex(double_cplx) :: ph
-    complex(double_cplx), allocatable, dimension(:,:) :: Ak, Wk, Mk
+    complex(double_cplx), allocatable, dimension(:,:) :: Ak, Wk
 
     cell = (/r_super_x, r_super_y, r_super_z/)
     kb = k2 - half*dk
-    allocate(Ak(nb,nb), Wk(nb,n), Mk(n,n), STAT=stat)
+    allocate(Ak(nb,nb), Wk(nb,n), STAT=stat)
     if(stat/=0) call cq_abort("Berry phase: cannot allocate the link matrices ", nb, n)
     Ak = cmplx(zero,zero,double_cplx)
     ! Sum over the stored pair blocks (a, b, L)
@@ -1847,10 +1981,9 @@ contains
          cmplx(zero,zero,double_cplx), Wk, nb)
     call zgemm('C','N', n, n, nb, cmplx(one,zero,double_cplx), C1, size(C1,1), Wk, nb, &
          cmplx(zero,zero,double_cplx), Mk, n)
-    call det_phase(Mk, n, arg, logabs)
-    deallocate(Ak, Wk, Mk)
+    deallocate(Ak, Wk)
     return
-  end subroutine matrix_overlap_phase
+  end subroutine link_matrix
 
   ! -----------------------------------------------------------
   ! Subroutine det_phase
@@ -1881,6 +2014,8 @@ contains
        logabs = logabs + log(abs(M(i,i)))
        if(ipiv(i)/=i) arg = arg + pi
     end do
+    if(.not.(abs(arg)<=huge(arg) .and. abs(logabs)<=huge(logabs))) call cq_abort( &
+         "Berry phase: overlap determinant between neighbouring k-points is not a finite number")
     return
   end subroutine det_phase
 
@@ -2096,10 +2231,10 @@ contains
   ! -----------------------------------------------------------
   !
   ! Reads and validates a data file written by write_berry_file: every
-  ! keyword is required once (NOcc, Shift and Overlap are optional, for files
-  ! from early versions, and then recorded as unknown), BerryFormat comes first,
-  ! records hold exactly the expected fields, and every number must be
-  ! readable and finite.
+  ! keyword is required once (NOcc, Shift and Overlap are optional in format 1,
+  ! for files from early versions, and then recorded as unknown), BerryFormat
+  ! comes first, records hold exactly the expected fields, every number must be
+  ! readable and finite, and the strings must be those of the mesh, in order.
   !
   subroutine read_berry_file(run, filename)
 
@@ -2265,6 +2400,7 @@ contains
           end do
           have_dir(alpha) = .true.
        case('End')
+          call fields(1)
           exit
        case default
           call bad("unknown keyword "//trim(key))
@@ -2275,6 +2411,11 @@ contains
          call bad("missing Cell, NSpin, SpinFactor, Mesh or Atoms")
     if(.not.any(have_dir)) call bad("no Direction data")
     if(fmt_in>=3 .and. len_trim(run%overlap)==0) call bad("Overlap record missing (required from format 3)")
+    if(fmt_in>=3 .and. .not.(have_shift .and. have_nocc)) &
+         call bad("Shift or NOcc record missing (required from format 3)")
+    do alpha = 1, 3
+       if(have_dir(alpha)) call check_strings(alpha)
+    end do
     if(allocated(run%splabel)) then
        if(any(run%species>size(run%splabel))) call bad("species index above SpeciesLabels")
     end if
@@ -2288,6 +2429,31 @@ contains
       character(len=*), intent(in) :: msg
       call cq_abort("Berry phase: invalid data file "//trim(filename)//": "//msg)
     end subroutine bad
+
+    ! The strings must form the mesh normal to direction a, in the order written
+    ! by process_berry (a repeated or missing string would change the average).
+    ! Without a Shift record the mesh is counted from the first string.
+    subroutine check_strings(a)
+      integer, intent(in) :: a
+      integer :: i1, i2, p1, p2, n1, n2, j
+      real(double), dimension(2) :: first, diff
+      p1 = 1 + mod(a,3)
+      p2 = 1 + mod(a+1,3)
+      n1 = run%mesh(p1)
+      n2 = run%mesh(p2)
+      first = run%dir(a)%kperp(:,1)
+      if(have_shift) first = (/ real(1-n1,double)/real(2*n1,double) + run%shift(p1), &
+           real(1-n2,double)/real(2*n2,double) + run%shift(p2) /)
+      do i1 = 1, n1
+         do i2 = 1, n2
+            j = (i1-1)*n2 + i2
+            diff = run%dir(a)%kperp(:,j) - first - &
+                 (/ real(i1-1,double)/real(n1,double), real(i2-1,double)/real(n2,double) /)
+            if(any(abs(diff-anint(diff))>1.0e-6_double)) call bad("k_perp of the strings is not the "// &
+                 "mesh normal to the direction, in order (Direction block)")
+         end do
+      end do
+    end subroutine check_strings
 
     ! The current record must hold exactly n fields (blanks or commas separate)
     subroutine fields(n)
@@ -2739,6 +2905,8 @@ contains
        if(delta<zero) minus(b,k) = .true.
        n_used = n_used + 1
     end do
+    if(n_used==0) call cq_abort("Berry phase: no run in Process.PolarisationRuns displaces one "// &
+         "coordinate of one atom from the reference: no Born effective charges. Runs skipped: ", n_skip)
     ! Symmetric sampling (sum d^3 = 0): the quadratic term cancels in the slope
     sym = abs(sd3) <= 1.0e-6_double*sa3
     zstar = zero
@@ -2762,7 +2930,11 @@ contains
        do a = 1, 3
           write(*,fmt='(8x,3f14.6)') zstar(a,:,k)
        end do
-       write(*,fmt='(8x,"Tr/3 ",f12.6)') (zstar(1,1,k)+zstar(2,2,k)+zstar(3,3,k))/three
+       if(all(sdd(:,k)>zero)) then
+          write(*,fmt='(8x,"Tr/3 ",f12.6)') (zstar(1,1,k)+zstar(2,2,k)+zstar(3,3,k))/three
+       else
+          write(*,fmt='(8x,"Tr/3 not available (missing columns)")')
+       end if
     end do
     ! Charge neutrality from the recorded ionic charges and occupied bands;
     ! unknown (old data file without NOcc) is not taken as neutral

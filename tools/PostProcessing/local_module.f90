@@ -14,6 +14,9 @@ module local
   real(double), dimension(2) :: efermi ! Allow two Fermi levels with spin
   real(double), dimension(:), allocatable :: kx,ky,kz, wtk
   real(double), dimension(:,:,:), allocatable :: eigenvalues
+  ! Occupations in eigenvalues.dat, per spin (Berry-phase jobs only)
+  real(double), dimension(:,:,:), allocatable :: occupations
+  real(double), parameter :: occ_missing = -1000.0_double ! not in the file
   integer, dimension(:,:,:), allocatable :: band_active_kp
   integer, dimension(:,:), allocatable   :: band_active_all
   real(double), dimension(:,:,:), allocatable :: current
@@ -80,6 +83,7 @@ module local
   real(double) :: berry_table_mb                 ! memory limit for PAO tables (MB)
   real(double) :: berry_max_mem_mb               ! abort above this estimated memory (MB; 0 = no check)
   character(len=8) :: berry_overlap              ! grid | matrix | expand | analytic (overlaps between k-points)
+  real(double) :: berry_ortho_tol                ! largest |C^H S C - 1| of the occupied bands accepted
   logical :: flag_berry_check_matrices           ! analytic: also integrate S, X on the grid and compare
   integer :: berry_n_runs                        ! directories in Process.PolarisationRuns
   character(len=256), dimension(:), allocatable :: berry_runs

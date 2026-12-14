@@ -16,12 +16,20 @@ PostProcessCQ both read the displaced structure.  A Conquest_input for the
 final ``Process.Job bec`` step is written to the output directory, with
 the Process.PolarisationRuns block listing the reference first.  Keywords
 are replaced with CONQUEST's label matching (case and the characters
-``.``, ``_``, ``-`` ignored): every earlier occurrence is removed.
+``.``, ``_``, ``-`` ignored; ``Keyword = value`` and ``Keyword=value`` are
+the same as ``Keyword value``): every earlier occurrence is removed.
 
 Workflow:
     make_bec_displacements.py REF OUT --delta 0.02
-    for d in OUT/ref OUT/a*; do (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"; done
-    cd OUT && PostProcessCQ          # Process.Job bec
+    ok=1
+    for d in OUT/ref OUT/a*; do
+        (cd "$d" && rm -f BerryPolarisation.dat && mpirun Conquest && PostProcessCQ) ||
+            { echo "$d failed"; ok=0; }
+    done
+    [ $ok = 1 ] && cd OUT && PostProcessCQ          # Process.Job bec
+
+A failed run must stop the last step: its directory may still hold the data
+file of an earlier calculation.
 
 The reference Conquest_input must already be set up for the Berry phase:
 static diagonalisation, Diag.MPMesh, and IO.outputWF with IO.maxnoWF and a
@@ -45,65 +53,83 @@ def strip_comment(line):
     return re.split(r"[!#;]", line, maxsplit=1)[0]
 
 
+# Characters of CONQUEST's tokens besides letters and digits (fdf_parse in
+# input_module.f90); '<' is a token by itself, everything else separates
+TOKEN_CHARS = set("$%&*+-./@^_~")
+
+
+def fdf_tokens(line):
+    """Tokens of an input line as (start, end) slices, split as CONQUEST's
+    fdf_parse does: '=', ':', ',' and other characters outside TOKEN_CHARS
+    separate tokens like blanks, '!', '#' and ';' start a comment, and a
+    quoted string is one token without its delimiters (to the end of the line if
+    it is not closed)."""
+    toks, in_token, quote = [], False, None
+    for i, c in enumerate(line.rstrip()):
+        if quote:
+            if c == quote:
+                quote, in_token = None, False
+            else:
+                toks[-1][1] = i + 1
+        elif c in "!#;":
+            break
+        elif (c.isascii() and c.isalnum()) or c in TOKEN_CHARS or (c in "\"'`" and in_token):
+            if not in_token:
+                in_token = True
+                toks.append([i, i])
+            toks[-1][1] = i + 1
+        elif c == "<":
+            toks.append([i, i + 1])
+            in_token = False
+        elif c in "\"'`":
+            quote, in_token = c, True
+            toks.append([i + 1, i + 1])
+        else:
+            in_token = False
+    return [(a, b) for a, b in toks]
+
+
+def token_strings(line):
+    return [line[a:b] for a, b in fdf_tokens(line)]
+
+
 def norm_label(label):
     """CONQUEST label matching: case and the characters . _ - are ignored."""
     return re.sub(r"[._-]", "", label).lower()
 
 
 def read_keywords(path):
-    """Keyword -> value (first occurrence, CONQUEST label matching); block contents skipped."""
+    """Keyword -> (first value token, whole value as fdf_string returns it) of the
+    first occurrence (CONQUEST label matching); block contents skipped.  A
+    keyword alone on its line is true, as for fdf_boolean."""
     keys = {}
     in_block = False
     with open(path) as fh:
         for raw in fh:
-            line = strip_comment(raw).strip()
-            if not line:
-                continue
-            low = line.lower()
-            if low.startswith("%block"):
+            toks = fdf_tokens(raw) if not in_block else []
+            first = raw[toks[0][0]:toks[0][1]].lower() if toks else raw.strip().lower()
+            if first.startswith("%block"):
                 in_block = True
-                continue
-            if low.startswith("%endblock"):
+            elif first.startswith("%endblock"):
                 in_block = False
-                continue
-            if in_block or line.startswith("%"):
-                continue
-            parts = line.split(None, 1)
-            keys.setdefault(norm_label(parts[0]), parts[1].strip() if len(parts) > 1 else "T")
+            elif toks and not first.startswith("%"):
+                value = ("T", "T")
+                if len(toks) > 1:
+                    value = (raw[toks[1][0]:toks[1][1]], raw[toks[1][0]:toks[-1][1]])
+                keys.setdefault(norm_label(first), value)
     return keys
 
 
-def get(keys, name, default=None):
-    return keys.get(norm_label(name), default)
+def first_token(keys, name, default=None):
+    """First value token of a keyword (logicals, integers, units)."""
+    return keys.get(norm_label(name), (default, default))[0]
 
 
-def first_token(value):
-    """First value token as CONQUEST's FDF tokenizer gives it: a quoted string
-    (single or double quotes) is one token without its delimiters."""
-    if value is None:
-        return None
-    v = value.strip()
-    if v[:1] in ("'", '"'):
-        end = v.find(v[0], 1)
-        if end < 0:
-            sys.exit(f"Unclosed quote in value {value!r}")
-        return v[1:end]
-    return v.split()[0] if v else ""
-
-
-def string_value(value):
-    """A string value as CONQUEST's fdf_string returns it (IO.Coordinates):
+def string_value(keys, name, default=None):
+    """Value of a keyword as CONQUEST's fdf_string returns it (file names):
     everything after the label, without the delimiters of a quoted string,
     so a file name may contain spaces, quoted or not."""
-    if value is None:
-        return None
-    v = value.strip()
-    if v[:1] in ("'", '"'):
-        end = v.find(v[0], 1)
-        if end < 0:
-            sys.exit(f"Unclosed quote in value {value!r}")
-        return v[1:end]
-    return v
+    return keys.get(norm_label(name), (default, default))[1]
 
 
 def read_block(path, name):
@@ -117,7 +143,7 @@ def read_block(path, name):
                 if inside:
                     return lines
             elif low.startswith("%block"):
-                parts = line.split()
+                parts = token_strings(line)
                 inside = len(parts) > 1 and norm_label(parts[1]) == norm_label(name)
             elif inside and line:
                 lines.append(line)
@@ -135,8 +161,7 @@ def relative_inside(path, what):
     return norm
 
 
-def is_true(value):
-    tok = first_token(value)
+def is_true(tok):
     return tok is not None and tok.lower() in ("t", "true", ".true.", "y", "yes")
 
 
@@ -203,7 +228,7 @@ def set_keys(text, keys, blocks=()):
         line = strip_comment(raw).strip()
         low = line.lower()
         if low.startswith("%block"):
-            name = line.split()[1] if len(line.split()) > 1 else ""
+            name = (token_strings(line) + ["", ""])[1]
             in_block = True
             skipping = norm_label(name) in want_blocks
             if skipping:
@@ -215,7 +240,7 @@ def set_keys(text, keys, blocks=()):
                 continue
         elif skipping:
             continue
-        elif line and not in_block and norm_label(line.split()[0]) in want:
+        elif not in_block and norm_label((token_strings(raw) + [""])[0]) in want:
             continue
         out.append(raw)
     new = [f"{k} {v}" for k, v in want.values() if v is not None]
@@ -272,18 +297,17 @@ def main():
         sys.exit("--delta must be a positive number (bohr)")
     inp = os.path.join(args.ref, "Conquest_input")
     keys = read_keywords(inp)
-    coord_path = get(keys, "IO.Coordinates")
+    coord_path = string_value(keys, "IO.Coordinates")
     if coord_path is None:
         sys.exit("IO.Coordinates not found in " + inp)
-    coord_path = string_value(coord_path)
-    proc_coords = string_value(get(keys, "Process.Coordinates"))
+    proc_coords = string_value(keys, "Process.Coordinates")
     if proc_coords is not None and proc_coords != coord_path:
         print(f"Note: Process.Coordinates {proc_coords} in REF is removed; PostProcessCQ "
               "will read the displaced IO.Coordinates file")
-    if is_true(get(keys, "IO.PdbIn", "F")):
+    if is_true(first_token(keys, "IO.PdbIn", "F")):
         sys.exit("PDB coordinate input (IO.PdbIn T) is not supported; use a CONQUEST coordinate file")
-    frac = is_true(get(keys, "IO.FractionalAtomicCoords", "T"))
-    units = (first_token(get(keys, "General.DistanceUnits", "bohr")) or "bohr").lower()
+    frac = is_true(first_token(keys, "IO.FractionalAtomicCoords", "T"))
+    units = (first_token(keys, "General.DistanceUnits", "bohr") or "bohr").lower()
     to_file = 1.0  # bohr -> file distance units
     if units.startswith("a") and not units.startswith("a0"):
         to_file = BOHR_TO_ANG  # file distances in Angstrom
@@ -293,14 +317,14 @@ def main():
         sys.exit("Cell lengths must be positive")
     # Every run writes its own data file, read back by the bec step from each
     # run directory: the name must not lead out of the directory
-    berry_file = string_value(get(keys, "Process.BerryFile"))
+    berry_file = string_value(keys, "Process.BerryFile")
     if berry_file is not None and (berry_file in ("", ".", "..") or "/" in berry_file
                                    or os.sep in berry_file):
         sys.exit(f"Process.BerryFile {berry_file!r}: give a plain file name (no directory); "
                  "each run directory needs its own data file")
-    berry_dir = get(keys, "Process.BerryDirection")
-    if berry_dir is not None and first_token(berry_dir) != "0":
-        print(f"Note: Process.BerryDirection {first_token(berry_dir)} in REF is replaced by 0 "
+    berry_dir = first_token(keys, "Process.BerryDirection", "0")
+    if berry_dir != "0":
+        print(f"Note: Process.BerryDirection {berry_dir} in REF is replaced by 0 "
               "(BEC needs all three directions)")
 
     selection = parse_atoms(args.atoms, len(atoms)) if args.atoms else list(range(1, len(atoms) + 1))
@@ -317,7 +341,7 @@ def main():
         copies = sorted(f for f in os.listdir(args.ref) if f.endswith(".ion"))
     copies = [relative_inside(f, "--copy") for f in copies]
     # Ion files named in ChemicalSpeciesLabel (General.PAOFromFiles T)
-    if is_true(get(keys, "General.PAOFromFiles", "F")):
+    if is_true(first_token(keys, "General.PAOFromFiles", "F")):
         for line in read_block(inp, "ChemicalSpeciesLabel"):
             try:
                 toks = shlex.split(line)
