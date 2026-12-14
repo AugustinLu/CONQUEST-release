@@ -14,6 +14,9 @@ module local
   real(double), dimension(2) :: efermi ! Allow two Fermi levels with spin
   real(double), dimension(:), allocatable :: kx,ky,kz, wtk
   real(double), dimension(:,:,:), allocatable :: eigenvalues
+  ! Occupations in eigenvalues.dat, per spin (Berry-phase jobs only)
+  real(double), dimension(:,:,:), allocatable :: occupations
+  real(double), parameter :: occ_missing = -1000.0_double ! not in the file
   integer, dimension(:,:,:), allocatable :: band_active_kp
   integer, dimension(:,:), allocatable   :: band_active_all
   real(double), dimension(:,:,:), allocatable :: current
@@ -69,4 +72,27 @@ module local
   integer :: n_atoms_pDOS
   integer, dimension(:), allocatable :: pDOS_atom_index
   logical :: flag_expand_range
+
+  ! Berry-phase polarisation and Born effective charges (berry_module)
+  integer, dimension(3) :: berry_mp              ! Monkhorst-Pack mesh of the run
+  real(double), dimension(3) :: berry_mp_shift   ! and its shift (fractional)
+  integer :: berry_direction                     ! 0 = all, 1-3 = x, y, z
+  integer, dimension(2) :: berry_nocc_in         ! occupied bands per spin (0 = from Ef)
+  real(double) :: berry_net_charge               ! General.NetCharge
+  character(len=80) :: berry_file                ! data file for one structure
+  real(double) :: berry_table_mb                 ! memory limit for PAO tables (MB)
+  real(double) :: berry_max_mem_mb               ! abort above this estimated memory (MB; 0 = no check)
+  character(len=8) :: berry_overlap              ! grid | matrix | expand | analytic (overlaps between k-points)
+  real(double) :: berry_ortho_tol                ! largest |C^H S C - 1| of the occupied bands accepted
+  logical :: flag_berry_check_matrices           ! analytic: also integrate S, X on the grid and compare
+  integer :: berry_n_runs                        ! directories in Process.PolarisationRuns
+  character(len=256), dimension(:), allocatable :: berry_runs
+  real(double) :: bec_disp_tol                   ! smallest displacement recognised (bohr)
+  logical :: flag_bec_asr                        ! apply ASR correction to output files
+  ! Displaced runs for the Born effective charges (displace_module)
+  real(double) :: bec_delta                      ! displacement (bohr)
+  character(len=80) :: bec_directory             ! directory to create
+  character(len=80) :: bec_coord_file            ! IO.Coordinates
+  logical :: flag_bec_one_sided                  ! only +delta
+  integer, dimension(:), allocatable :: bec_atoms ! atoms to move (not allocated: all)
 end module local
