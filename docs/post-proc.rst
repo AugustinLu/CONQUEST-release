@@ -474,7 +474,8 @@ change of polarisation between structures, the mode effective charge of
 a distortion and the Born effective charge (BEC) tensors.  Unlike the
 Resta approach in CONQUEST itself (see :ref:`es_pol`), which needs a
 large cell and :math:`\Gamma`-point sampling, this works with the
-primitive cell and a Monkhorst-Pack mesh.
+primitive cell and a Monkhorst-Pack mesh.  To calculate Born effective
+charges, start with the :ref:`step-by-step guide <pp_bec_steps>`.
 
 The polarisation is :math:`\mathbf{P} = \mathbf{P}_{ion} + \mathbf{P}_{el}`
 with :math:`\mathbf{P}_{ion} = \frac{e}{\Omega}\sum_\kappa Z_\kappa \mathbf{r}_\kappa`
@@ -508,17 +509,19 @@ coefficients are not on the PAOs) and for ``Basis.MultisiteSF T``
 (CONQUEST writes MSSF wavefunctions in the PAO basis, but this has not
 been tested); collinear spin with at least one occupied band in each
 spin channel (a fully polarised insulator with an empty channel is not
-supported).  **Not yet
-tested:** spin-polarised calculations and meshes that are not
-Gamma-centred; all
-validation so far used primitive PAOs, no spin and ``Diag.GammaCentred T``.  The
+supported).  PAOs with angular momentum above 3 are refused.  Spin
+polarisation and a mesh that is not Gamma-centred have been run only in one
+small test (triplet O\ :sub:`2`), without a reference value to compare
+with; all other validation used primitive PAOs, no spin and
+``Diag.GammaCentred T``.  The
 method needs a gapped, fully occupied manifold: ``PostProcessCQ`` checks
 that the same number of bands lies below the Fermi level at every
 k-point and that the electron count matches, and warns for a small gap.
 It also compares the occupations in ``eigenvalues.dat`` with 1 for the
 occupied and 0 for the empty bands: a difference above 0.01 stops the job
 (a warning only, if ``Process.BerryNumOccupied`` is set), and a smaller
-one gives a warning, as do files without occupations.  Use a gap that is
+one that shows in the four decimals of the file gives a warning, as do
+files without occupations.  Use a gap that is
 large compared with the smearing.  ``PostProcessCQ`` runs these
 jobs serially and stops if started on more than one MPI process: start
 one process per structure.  It does not check that the SCF converged:
@@ -612,15 +615,17 @@ than with ``grid`` or ``matrix`` (it can exceed 1) and is not a measure
 of mesh quality, so the small-overlap warning is given for ``grid`` and
 ``matrix`` only.  These options are experimental: serial, orthorhombic
 cells, primitive PAOs, tested on one
-system with angular momenta up to 2 and without spin.
+system with angular momenta up to 2 (and run once with spin, see above).
 
 The memory estimate is printed before the calculation and checked
 against ``Process.BerryMaxMemoryMB`` at each large allocation:
 
 * all routes: the coefficients read, and for the orthonormality check
-  described below the pair blocks, dense link matrix and radial tables of
-  the analytic overlap matrix (freed afterwards, except for
-  ``analytic``, which uses them);
+  described below the radial tables, pair lookup (atoms squared times
+  lattice images, 4 bytes each) and pair blocks of the analytic overlap
+  matrix and its product with the coefficients (freed afterwards, except
+  for ``analytic``, which uses the matrices).  In a small cell this can be
+  more than the rest of a ``grid`` calculation needs;
 * ``grid``: four arrays of the occupied wavefunctions on the grid (16
   bytes per band and grid point each), which grow as the number of bands
   times the number of grid points, so large cells need a lot of memory;
@@ -637,27 +642,29 @@ against ``Process.BerryMaxMemoryMB`` at each large allocation:
   radial functions).
 
 A data file left by an earlier run is deleted as soon as the input is
-loaded, before anything else that can fail (``bec`` likewise deletes
+loaded, before the checks that can stop the job (``bec`` likewise deletes
 ``BEC_extended.xyz`` and ``BEC_tensors.json``); if ``Process.BerryFile``
 names an existing file that is not a Berry-phase data file, the job
 stops instead.  Data-file records are separated by spaces only: ``/``,
-``*`` and ``,`` are refused, and the strings must be those of the mesh, in
-order.
+``*`` and ``,`` are refused, the strings must be those of the mesh, in
+order, and only blank and comment lines may follow the ``End`` line.
 
 The wavefunction files, ``eigenvalues.dat`` and the coordinates must come
 from the same CONQUEST run.  The job stops if the eigenvalue stored with a
 band differs from ``eigenvalues.dat`` by more than 1e-8 Ha, if an atom is
 missing or repeated, if a number is not finite, or if the occupied bands
 are not orthonormal at some k-point with the overlap matrix :math:`S` of
-the coordinates and PAOs read: the largest element of
-:math:`\vert C^\dagger S C - 1\vert` is printed and must not exceed
+the coordinates and PAOs read: the largest eigenvalue (in magnitude) of
+:math:`C^\dagger S C - 1` is printed and must not exceed
 ``Process.BerryOrthoTolerance``.  The last test finds files of another
 structure even when the eigenvalues agree, as for displacements
-:math:`\pm\delta` from a centre of inversion.  In tests it was below 1e-5
-for matching files, and 3e-3 or more when one atom of BaTiO\ :sub:`3` was
-0.02 bohr away from its position in the CONQUEST run; it grows in
-proportion to the displacement, so differences below about 0.001 bohr are
-not found.  Files from a run with the same coordinates and PAOs but other
+:math:`\pm\delta` from a centre of inversion.  In tests it was below
+2e-5 for matching files and 3e-3 or more when one atom was 0.02 bohr away
+from its position in the CONQUEST run (BaTiO\ :sub:`3` with 5, 40 and 135
+atoms; it did not fall between 40 and 135).
+It grows in proportion to the displacement, so differences below about
+0.001 bohr are not found, and a shift of all atoms together is not either.
+Files from a run with the same coordinates and PAOs but other
 settings (e.g. functional or SCF) are not all recognised: do not
 mix the files of different runs.  The job also stops when an input file is
 missing or no band lies in the window written out.  Fatal input errors
@@ -709,6 +716,55 @@ individual atoms.
 
 Born effective charges
 ----------------------
+
+.. _pp_bec_steps:
+
+**Step by step.**  The tensors come from one reference structure and, for
+every atom and Cartesian direction, two runs with that atom moved by
+:math:`\pm\delta`: :math:`6N+1` CONQUEST runs for :math:`N` atoms.
+
+1. *Reference run.*  Make a directory, here ``ref_dir``, with the relaxed
+   structure: ``Conquest_input``, the coordinates and the ion files.  Use
+   the settings given above under "The CONQUEST run" (static,
+   diagonalisation, Monkhorst-Pack mesh, all occupied bands written, tight
+   SCF).  Run CONQUEST there, then ``PostProcessCQ`` with ``Process.Job
+   pol``, and check that the SCF converged, that the number of occupied
+   bands is right and that the gap is open.
+2. *Create the displaced runs* with the script
+   ``tools/PostProcessing/make_bec_displacements.py`` of the CONQUEST
+   source (it needs Python 3 and nothing else; ``--help`` lists the
+   options).  It only writes input files and does not start CONQUEST::
+
+      python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
+
+   This makes the new directory ``bec_dir`` with ``ref`` (undisplaced) and
+   two directories for each atom and direction, e.g. ``a0001_x_p`` and
+   ``a0001_x_m`` for atom 1 moved by :math:`+\delta` and :math:`-\delta`
+   along x (:math:`\delta` in bohr).  Each is ready to run.
+3. *Run CONQUEST, then PostProcessCQ* (one process, ``Process.Job pol`` is
+   already set) in ``ref`` and in every ``a*`` directory.
+4. *Combine:* run ``PostProcessCQ`` in ``bec_dir`` itself, whose
+   ``Conquest_input`` the script has written with ``Process.Job bec`` and
+   the list of runs.  The tensors are printed and written to
+   ``BEC_tensors.json`` and ``BEC_extended.xyz`` in ``bec_dir``.
+
+Steps 3 and 4 as a bash script (save it to a file; it stops at the first
+failure, so that step 4 never uses an incomplete set of runs)::
+
+   set -e
+   for d in bec_dir/ref bec_dir/a*; do
+      (cd "$d"; mpirun Conquest; PostProcessCQ)
+   done
+   cd bec_dir
+   PostProcessCQ
+
+After a failure, delete ``BerryPolarisation.dat`` in the directory
+concerned if there is one, since ``bec`` would use it, repeat the
+two commands in it and in those after it, and then run step 4.
+Finally check that every SCF converged, that the acoustic sum is small, and
+the convergence with :math:`\delta` (0.01-0.02 bohr is usually suitable;
+compare e.g. :math:`\pm 0.02` and :math:`\pm 0.01` bohr), the k-point mesh
+and the SCF.  The rest of this section gives the details.
 
 With ``Process.Job bec``, the runs listed in
 ``Process.PolarisationRuns`` (the undisplaced reference first) must each
@@ -771,7 +827,7 @@ SCF to 1e-6 Ha (the density file holds about six significant digits).
    Process.BECDispTolerance real (default: 1e-5 bohr; smaller changes are ignored)
    Process.BECApplyASR boolean (default: F; ASR-corrected tensors in BEC_extended.xyz)
 
-The script ``tools/PostProcessing/make_bec_displacements.py`` creates
+The script ``make_bec_displacements.py`` (step 2 above) creates
 the displaced run directories from a reference directory, sets
 ``Process.Job pol`` and ``Process.BerryDirection 0`` in each, and writes
 a ``Conquest_input`` with the ``Process.PolarisationRuns`` block for the
@@ -786,25 +842,8 @@ By default the ``*.ion`` files of the reference are copied, and with
 ``ChemicalSpeciesLabel``; ``--copy`` lists other files, which keep their
 path relative to the reference directory and may not name a generated
 file or lie outside that directory.  ``Process.BerryFile``, if set, must
-be a plain file name, since each run needs its own data file.  Run
-PostProcessCQ only after CONQUEST succeeded (``&&``), and the ``bec`` step
-only if every run succeeded: the directory of a failed run may still hold
-the data file of an earlier calculation, which ``bec`` would use.  With the
-default ``Process.BerryFile``:
-
-::
-
-   python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
-   ok=1
-   for d in bec_dir/ref bec_dir/a*; do
-      (cd "$d" && rm -f BerryPolarisation.dat && mpirun Conquest && PostProcessCQ) ||
-         { echo "$d failed"; ok=0; }
-   done
-   [ $ok = 1 ] && cd bec_dir && PostProcessCQ
-
-A displacement of 0.01-0.02 bohr is usually suitable; check the
-convergence with the displacement (e.g. compare :math:`\pm 0.02` and
-:math:`\pm 0.01` bohr), the k-point mesh and the SCF.
+be a plain file name, since each run needs its own data file.  The output
+directory must not exist.
 
 Go to :ref:`top <post-proc>`.
 

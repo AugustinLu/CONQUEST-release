@@ -19,17 +19,19 @@ are replaced with CONQUEST's label matching (case and the characters
 ``.``, ``_``, ``-`` ignored; ``Keyword = value`` and ``Keyword=value`` are
 the same as ``Keyword value``): every earlier occurrence is removed.
 
-Workflow:
-    make_bec_displacements.py REF OUT --delta 0.02
-    ok=1
+Workflow (a bash script; it stops at the first failure, so that the last step
+never uses an incomplete or older set of runs):
+    set -e
+    python3 make_bec_displacements.py REF OUT --delta 0.02
     for d in OUT/ref OUT/a*; do
-        (cd "$d" && rm -f BerryPolarisation.dat && mpirun Conquest && PostProcessCQ) ||
-            { echo "$d failed"; ok=0; }
+        (cd "$d"; mpirun Conquest; PostProcessCQ)
     done
-    [ $ok = 1 ] && cd OUT && PostProcessCQ          # Process.Job bec
+    cd OUT
+    PostProcessCQ          # Process.Job bec
 
-A failed run must stop the last step: its directory may still hold the data
-file of an earlier calculation.
+After a failure, delete Process.BerryFile (default BerryPolarisation.dat) in
+the directory concerned if it is there, repeat the two commands in it and in
+those after it, then run the last step.
 
 The reference Conquest_input must already be set up for the Berry phase:
 static diagonalisation, Diag.MPMesh, and IO.outputWF with IO.maxnoWF and a
@@ -46,11 +48,6 @@ import shutil
 import sys
 
 BOHR_TO_ANG = 0.52917721067  # as CONQUEST units.module.f90
-
-
-def strip_comment(line):
-    """Remove a trailing CONQUEST comment (!, # or ;)."""
-    return re.split(r"[!#;]", line, maxsplit=1)[0]
 
 
 # Characters of CONQUEST's tokens besides letters and digits (fdf_parse in
@@ -93,6 +90,16 @@ def token_strings(line):
     return [line[a:b] for a, b in fdf_tokens(line)]
 
 
+def directive(line):
+    """('block', name) or ('endblock', name) if the line opens or closes a
+    block, else (None, ''); compared as tokens, as CONQUEST does."""
+    toks = token_strings(line) + ["", ""]
+    first = toks[0].lower()
+    if first in ("%block", "%endblock"):
+        return first[1:], norm_label(toks[1])
+    return None, ""
+
+
 def norm_label(label):
     """CONQUEST label matching: case and the characters . _ - are ignored."""
     return re.sub(r"[._-]", "", label).lower()
@@ -106,17 +113,17 @@ def read_keywords(path):
     in_block = False
     with open(path) as fh:
         for raw in fh:
-            toks = fdf_tokens(raw) if not in_block else []
-            first = raw[toks[0][0]:toks[0][1]].lower() if toks else raw.strip().lower()
-            if first.startswith("%block"):
-                in_block = True
-            elif first.startswith("%endblock"):
-                in_block = False
-            elif toks and not first.startswith("%"):
-                value = ("T", "T")
-                if len(toks) > 1:
-                    value = (raw[toks[1][0]:toks[1][1]], raw[toks[1][0]:toks[-1][1]])
-                keys.setdefault(norm_label(first), value)
+            kind, _ = directive(raw)
+            if kind:
+                in_block = kind == "block"
+                continue
+            toks = fdf_tokens(raw)
+            if in_block or not toks:
+                continue
+            value = ("T", "T")
+            if len(toks) > 1:
+                value = (raw[toks[1][0]:toks[1][1]], raw[toks[1][0]:toks[-1][1]])
+            keys.setdefault(norm_label(raw[toks[0][0]:toks[0][1]]), value)
     return keys
 
 
@@ -133,21 +140,29 @@ def string_value(keys, name, default=None):
 
 
 def read_block(path, name):
-    """Lines of the first block ``name`` (CONQUEST label matching), comments removed."""
+    """Lines of the first block ``name`` (CONQUEST label matching); blank lines
+    and lines starting with '#' are dropped, as by CONQUEST's input loader."""
     lines, inside = [], False
     with open(path) as fh:
         for raw in fh:
-            line = strip_comment(raw).strip()
-            low = line.lower()
-            if low.startswith("%endblock"):
+            kind, label = directive(raw)
+            if kind == "block":
+                inside = label == norm_label(name)
+            elif kind == "endblock":
                 if inside:
                     return lines
-            elif low.startswith("%block"):
-                parts = token_strings(line)
-                inside = len(parts) > 1 and norm_label(parts[1]) == norm_label(name)
-            elif inside and line:
-                lines.append(line)
+            elif inside and raw.strip() and not raw.lstrip().startswith("#"):
+                lines.append(raw.strip())
     return lines if inside else []
+
+
+def list_fields(line, n):
+    """First n fields of a block line, as CONQUEST's list-directed read splits
+    them: blanks separate, quoted strings are kept whole."""
+    lex = shlex.shlex(line, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = lex.escape = ""
+    return [tok for _, tok in zip(range(n), lex)]
 
 
 def relative_inside(path, what):
@@ -225,15 +240,13 @@ def set_keys(text, keys, blocks=()):
     skipping = False
     in_block = False
     for raw in text.splitlines():
-        line = strip_comment(raw).strip()
-        low = line.lower()
-        if low.startswith("%block"):
-            name = (token_strings(line) + ["", ""])[1]
+        kind, label = directive(raw)
+        if kind == "block":
             in_block = True
-            skipping = norm_label(name) in want_blocks
+            skipping = label in want_blocks
             if skipping:
                 continue
-        elif low.startswith("%endblock"):
+        elif kind == "endblock":
             in_block = False
             if skipping:
                 skipping = False
@@ -344,7 +357,7 @@ def main():
     if is_true(first_token(keys, "General.PAOFromFiles", "F")):
         for line in read_block(inp, "ChemicalSpeciesLabel"):
             try:
-                toks = shlex.split(line)
+                toks = list_fields(line, 4)
             except ValueError:
                 sys.exit(f"Cannot read ChemicalSpeciesLabel line {line!r}")
             if len(toks) < 4:
@@ -372,7 +385,10 @@ def main():
     common = {"IO.Coordinates": coord_name, "Process.Coordinates": None}
     run_text = set_keys(text, dict(common, **{"Process.Job": "pol", "Process.BerryDirection": "0"}))
 
-    os.makedirs(args.out, exist_ok=False)
+    try:
+        os.makedirs(args.out)
+    except FileExistsError:
+        sys.exit(f"{args.out} exists; choose a new directory")
     runs = []
 
     def make_run(name, new_atoms):

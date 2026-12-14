@@ -212,13 +212,14 @@ contains
        mem_psi = 16.0_double*(four*real(nb_sf,double)*real(nmax,double) + real(nmax,double)**2)/1.0e6_double
     end if
     mem_base = mem_psi + mem_coef
-    ! Do the coefficients belong to these atomic positions?  (analytic: below,
-    ! with the matrices built for the phases)
-    if(berry_overlap/='analytic') call check_orthonormality(cell, mem_coef, nocc)
     write(*,fmt='(4x,"Memory estimate: wavefunctions or coefficient work arrays ",f10.1, &
          &" MB, coefficients ",f10.1," MB")') mem_psi, mem_coef
     if(berry_max_mem_mb>zero .and. mem_base>berry_max_mem_mb) call cq_abort( &
          "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base, berry_max_mem_mb)
+    ! Do the coefficients belong to these atomic positions?  Done before the
+    ! work arrays above are allocated (analytic: below, with the matrices built
+    ! for the phases)
+    if(berry_overlap/='analytic') call check_orthonormality(cell, mem_coef, nocc)
     ! PAO values on the grid, reused for every k-point if they fit within
     ! Process.BerryTableMB and what Process.BerryMaxMemoryMB leaves (not needed
     ! by the analytic route unless its matrices are checked against the grid)
@@ -249,7 +250,7 @@ contains
                   "PAO tables; raise Process.BerryTableMB or Process.BerryMaxMemoryMB")
              call compare_pair_matrices(cell, gpv, mem_base)   ! leaves the analytic matrices built
           else
-             call build_pair_matrices_analytic(cell, mem_base)
+             call build_pair_matrices_analytic(cell, mem_base, .true.)
           end if
           call check_orthonormality(cell, mem_base, nocc)
        else
@@ -403,6 +404,7 @@ contains
     real(double), parameter :: occ_tol = 0.01_double, occ_warn = 5.0e-5_double
     integer :: i_spin, i_kp, i_band, n, n_vary
     integer, dimension(2) :: where_worst
+    character(len=80) :: loc
     real(double) :: n_elec, homo, lumo, target_occ, dev, worst
     character(len=*), parameter :: sub_name = "find_occupied_bands"
 
@@ -474,14 +476,14 @@ contains
        if(any(occupations(:,:,i_spin)==occ_missing)) call cq_warn(sub_name, &
             "No occupations in eigenvalues.dat for some bands: fractional occupation not checked there. Spin ", i_spin)
        if(worst>occ_warn) then
-          write(*,fmt='(4x,"Spin ",i1,": occupations differ from 1 (occupied) or 0 (empty) by up to ",f8.4, &
-               &" at k-point ",i6," band ",i6)') i_spin, worst, where_worst
-          if(worst>occ_tol .and. berry_nocc_in(i_spin)==0) call cq_abort("Berry phase: fractional "// &
-               "occupations in eigenvalues.dat: the bands taken as occupied are not those of the SCF "// &
-               "(smearing too large for the gap, or a metal; Process.BerryNumOccupied overrides). "// &
-               "Largest error, limit ", worst, occ_tol)
-          call cq_warn(sub_name, "Fractional occupations in eigenvalues.dat: the SCF density is not that "// &
-               "of the occupied bands used here; check the smearing and the gap. Largest error ", worst)
+          write(loc,'("spin ",i1,", k-point ",i6,", band ",i6)') i_spin, where_worst
+          ! (small margin: the occupations have four decimals)
+          if(worst>occ_tol+1.0e-6_double .and. berry_nocc_in(i_spin)==0) call cq_abort("Berry phase: "// &
+               "fractional occupations in eigenvalues.dat ("//trim(loc)//"): the bands taken as occupied are "// &
+               "not those of the SCF (smearing too large for the gap, or a metal). Process.BerryNumOccupied "// &
+               "(and Process.BerryNumOccupiedDown) override this. Difference from 0 or 1, limit ", worst, occ_tol)
+          call cq_warn(sub_name, "Fractional occupations in eigenvalues.dat ("//trim(loc)//"): the SCF density is "// &
+               "not that of the occupied bands used here; check the smearing and the gap. Difference ", worst)
        end if
        ! Coefficients present?
        do i_band = 1, nocc(i_spin)
@@ -1113,9 +1115,14 @@ contains
     if(want_s) mb = mb + 8.0_double*real(nel,double)
     if(want_x) mb = mb + 24.0_double*real(nel,double)
     if(want_e) mb = mb + 48.0_double*real(nel,double)
-    mb = mb/1.0e6_double + 16.0_double*real(nb,double)**2/1.0e6_double   ! plus the dense link matrix Ak
-    write(*,fmt='(4x,"Pair blocks: ",i7," pairs, ",i10," elements, ",f10.1," MB (with the link matrix)")') &
-         n_pair, nel, mb
+    mb = mb/1.0e6_double
+    if(want_x .or. want_e) then
+       mb = mb + 16.0_double*real(nb,double)**2/1.0e6_double   ! plus the dense link matrix Ak
+       write(*,fmt='(4x,"Pair blocks: ",i7," pairs, ",i10," elements, ",f10.1," MB (with the link matrix)")') &
+            n_pair, nel, mb
+    else
+       write(*,fmt='(4x,"Pair blocks: ",i7," pairs, ",i10," elements, ",f10.1," MB")') n_pair, nel, mb
+    end if
     call check_memory(mem_base + mb, "pair blocks")
     stat = 0
     if(want_s) allocate(Sblk(nel), STAT=stat)
@@ -1202,7 +1209,7 @@ contains
   ! integrated with CONQUEST's real harmonics (re_sph_hrmnc) on an exact
   ! product quadrature; the radial integrals are tabulated against d.
   !
-  subroutine build_pair_matrices_analytic(cell, mem_base)
+  subroutine build_pair_matrices_analytic(cell, mem_base, want_x)
 
     use numbers
     use global_module, only: ni_in_cell, atom_coord, species_glob
@@ -1215,6 +1222,7 @@ contains
 
     real(double), dimension(3), intent(in) :: cell
     real(double), intent(in) :: mem_base
+    logical, intent(in) :: want_x   ! also X (F: only S, for the orthonormality check)
 
     integer, parameter :: nrad = 2001, nth = 16, nph = 32, lang = 7
     real(double), parameter :: kmax = 40.0_double, dd = 0.02_double
@@ -1339,7 +1347,7 @@ contains
        do l = 0, pao(sp)%greatest_angmom
           do nz = 1, pao(sp)%angmom(l)%n_zeta_in_angmom
              do s = 1, 2
-                if(s==1 .and. l==0) cycle
+                if(.not.want_x .or. (s==1 .and. l==0)) cycle
                 nt = nt + 1
                 tX(sp,l,nz,s) = nt
              end do
@@ -1401,7 +1409,8 @@ contains
     ! (L up to la + lb + 1 <= 2 lmax + 1); counted against Process.BerryMaxMemoryMB
     nd = int(two*maxval(rmax_sp)/dd) + 4
     ncol = nt*ns
-    lt = 2*lmax_pao + 1
+    lt = 2*lmax_pao
+    if(want_x) lt = lt + 1
     mb_tab = 8.0_double*real(nd,double)*real(ncol,double)*real(lt+1,double)/1.0e6_double
     write(*,fmt='(4x,"Analytic radial tables: ",f10.1," MB (",f10.1," MB while built)")') mb_tab, &
          mb_tab + 8.0_double*(real(nd,double)*real(nk,double) + real(nk,double)*real(ncol,double))/1.0e6_double
@@ -1451,7 +1460,7 @@ contains
     end do
     call index_pairs
     deallocate(pair_id)   ! the pair list (pr_*) is kept
-    call alloc_pair_blocks(.true., .true., .false., mem_base + mb_tab)
+    call alloc_pair_blocks(.true., want_x, .false., mem_base + mb_tab)
     ! Matrix elements of every pair
     do id = 1, n_pair
        a = pr_a(id)
@@ -1716,7 +1725,7 @@ contains
     end do
     call free_pair_blocks
     ! Analytic integrals (kept for the calculation)
-    call build_pair_matrices_analytic(cell, mem_base + mb_saved)
+    call build_pair_matrices_analytic(cell, mem_base + mb_saved, .true.)
     ! Largest differences over the union of the two pair sets (a missing pair counts as zero)
     ds = zero
     dx = zero
@@ -1815,16 +1824,20 @@ contains
   ! run with other positions are not, although their eigenvalues can agree
   ! with eigenvalues.dat (files of the two runs mixed up together, or
   ! structures related by symmetry, such as +/- displacements from a centre of
-  ! inversion).  S is the two-centre (analytic) one, so the test does not
-  ! depend on the real-space grid.  Every k-point in the files is tested; the
-  ! job stops above Process.BerryOrthoTolerance.  Files from a run with the
-  ! same positions and PAOs but other settings are not detected here.
+  ! inversion).  The measure is the spectral norm of C^H S C - 1 (its largest
+  ! |eigenvalue|): a wrong position of one atom is a local error, which single
+  ! matrix elements between extended bands would dilute in a large cell.  S is
+  ! the two-centre (analytic) one, so the test does not depend on the
+  ! real-space grid.  Every k-point in the files is tested; the job stops above
+  ! Process.BerryOrthoTolerance.  It is a consistency check, not a proof of
+  ! origin: a run with the same positions and PAOs but other settings, or
+  ! shifted as a whole, passes.
   !
   subroutine check_orthonormality(cell, mem_base, nocc)
 
     use numbers
     use local, only: nkp, berry_ortho_tol
-    use global_module, only: nspin
+    use global_module, only: nspin, atom_coord
     use GenComms, only: cq_abort
 
     implicit none
@@ -1833,80 +1846,80 @@ contains
     real(double), intent(in) :: mem_base
     integer, dimension(2), intent(in) :: nocc
 
-    integer :: i, i_spin, i_kp, n, stat
+    integer :: i, i_spin, i_kp, n, stat, id, a, b, na, mu, o, info
     integer, dimension(2) :: where_worst
     logical :: built_here
-    real(double) :: dev, worst
-    real(double), dimension(3) :: kvec, no_step
-    complex(double_cplx), allocatable, dimension(:,:) :: C, M
+    real(double) :: dev, worst, t, mb
+    real(double), dimension(3) :: kvec, d
+    complex(double_cplx) :: ph
+    real(double), allocatable, dimension(:) :: ev, rwork
+    complex(double_cplx), allocatable, dimension(:) :: work
+    complex(double_cplx), allocatable, dimension(:,:) :: C, SC, M
+    character(len=60) :: loc
 
     built_here = .not.allocated(Sblk)
     if(built_here) then
        write(*,fmt='(4x,"Overlap matrix for the orthonormality check:")')
-       call build_pair_matrices_analytic(cell, mem_base)
+       call build_pair_matrices_analytic(cell, mem_base, .false.)
     end if
-    no_step = zero
+    n = maxval(nocc(1:nspin))
+    mb = 8.0_double*real(size(Sblk),double) + 16.0_double*(two*real(nb,double) + real(n,double))*real(n,double)
+    if(allocated(Xblk)) mb = mb + 8.0_double*real(size(Xblk),double)
+    call check_memory(mem_base + mb/1.0e6_double, "orthonormality check")
     worst = zero
     where_worst = 1
     do i_spin = 1, nspin
        n = nocc(i_spin)
-       allocate(C(nb,n), M(n,n), STAT=stat)
+       allocate(C(nb,n), SC(nb,n), M(n,n), ev(n), rwork(3*n), work(2*n), STAT=stat)
        if(stat/=0) call cq_abort("Berry phase: cannot allocate the orthonormality check ", nb, n)
        do i_kp = 1, nkp
+          write(loc,'("spin ",i1,", k-point ",i6," of eigenvalues.dat")') i_spin, i_kp
           call coef_matrix(i_kp, .false., i_spin, n, C, kvec)
-          ! With no step in k the first-order expansion is the overlap itself
-          call link_matrix(C, kvec, C, kvec, no_step, 1, n, .true., M)
+          ! S(k) C from the pair blocks, with the phases of the Bloch sums
+          SC = cmplx(zero,zero,double_cplx)
+          do id = 1, n_pair
+             a = pr_a(id)
+             b = pr_b(id)
+             na = bnp(a)
+             d = atom_coord(:,b) + cell*real(pr_L(:,id),double) - atom_coord(:,a)
+             t = dot_product(kvec, d)
+             ph = cmplx(cos(t),sin(t),double_cplx)
+             do i = 1, n
+                do mu = 1, bnp(b)
+                   o = pr_off(id) + (mu-1)*na
+                   SC(boff(a)+1:boff(a)+na,i) = SC(boff(a)+1:boff(a)+na,i) + ph*C(boff(b)+mu,i)*Sblk(o+1:o+na)
+                end do
+             end do
+          end do
+          call zgemm('C','N', n, n, nb, cmplx(one,zero,double_cplx), C, nb, SC, nb, &
+               cmplx(zero,zero,double_cplx), M, n)
           do i = 1, n
              M(i,i) = M(i,i) - cmplx(one,zero,double_cplx)
           end do
-          dev = maxval(abs(M))
+          if(.not.all(abs(M)<=huge(dev))) call cq_abort("Berry phase: C^H S C is not a finite number, "//trim(loc))
+          call zheev('N', 'U', n, M, n, ev, work, 2*n, rwork, info)
+          if(info/=0) call cq_abort("Berry phase: zheev failed in the orthonormality check, "//trim(loc), info)
+          dev = maxval(abs(ev))
           if(dev>worst) then
              worst = dev
              where_worst = (/i_spin, i_kp/)
           end if
        end do
-       deallocate(C, M)
+       deallocate(C, SC, M, ev, rwork, work)
     end do
     if(built_here) call free_pair_blocks
-    write(*,fmt='(4x,"Orthonormality of the occupied bands: max|C^H S C - 1| ",es10.3, &
-         &" (spin ",i1,", k-point ",i6,"; limit ",es10.3,")")') worst, where_worst, berry_ortho_tol
-    if(worst>berry_ortho_tol) call cq_abort("Berry phase: the occupied bands are not orthonormal: "// &
-         "Process*WF.dat and the atomic positions or PAOs read here are not from the same run "// &
-         "(max|C^H S C - 1|, Process.BerryOrthoTolerance) ", worst, berry_ortho_tol)
+    write(loc,'("spin ",i1,", k-point ",i6," of eigenvalues.dat")') where_worst
+    write(*,fmt='(4x,"Orthonormality of the occupied bands: |C^H S C - 1| ",es10.3," (",a,"; limit ",es10.3,")")') &
+         worst, trim(loc), berry_ortho_tol
+    if(worst>berry_ortho_tol) call cq_abort("Berry phase: the occupied bands are not orthonormal with the "// &
+         "atomic positions and PAOs read here ("//trim(loc)//"). Check that Process*WF.dat, eigenvalues.dat, the "// &
+         "coordinates and the ion files are from the same run. |C^H S C - 1|, Process.BerryOrthoTolerance: ", &
+         worst, berry_ortho_tol)
     return
   end subroutine check_orthonormality
 
   ! -----------------------------------------------------------
   ! Subroutine matrix_overlap_phase
-  ! -----------------------------------------------------------
-  !
-  ! arg det M and ln|det M| of the matrix M of link_matrix
-  !
-  subroutine matrix_overlap_phase(C1, k1, C2, k2, dk, alpha, n, expand, arg, logabs)
-
-    use GenComms, only: cq_abort
-
-    implicit none
-
-    complex(double_cplx), dimension(:,:), intent(in) :: C1, C2
-    real(double), dimension(3), intent(in) :: k1, k2, dk
-    integer, intent(in) :: alpha, n
-    logical, intent(in) :: expand
-    real(double), intent(out) :: arg, logabs
-
-    integer :: stat
-    complex(double_cplx), allocatable, dimension(:,:) :: Mk
-
-    allocate(Mk(n,n), STAT=stat)
-    if(stat/=0) call cq_abort("Berry phase: cannot allocate the link matrices ", nb, n)
-    call link_matrix(C1, k1, C2, k2, dk, alpha, n, expand, Mk)
-    call det_phase(Mk, n, arg, logabs)
-    deallocate(Mk)
-    return
-  end subroutine matrix_overlap_phase
-
-  ! -----------------------------------------------------------
-  ! Subroutine link_matrix
   ! -----------------------------------------------------------
   !
   ! M = C1^H A C2 with, for Bloch vectors k1 and k2 of the coefficients and
@@ -1916,8 +1929,9 @@ contains
   ! where E = <phi_a|exp(-i dk.(r-R_m))|phi_bL> (matrix) or its first-order
   ! expansion S - i dk.(X - d S/2), d = tau_b + L - tau_a, as in Eq. (85) of
   ! Soler et al., J. Phys.: Condens. Matter 14, 2745 (2002) (expand).
+  ! Returns arg det M and ln|det M|.
   !
-  subroutine link_matrix(C1, k1, C2, k2, dk, alpha, n, expand, Mk)
+  subroutine matrix_overlap_phase(C1, k1, C2, k2, dk, alpha, n, expand, arg, logabs)
 
     use numbers
     use dimens, only: r_super_x, r_super_y, r_super_z
@@ -1930,17 +1944,17 @@ contains
     real(double), dimension(3), intent(in) :: k1, k2, dk
     integer, intent(in) :: alpha, n
     logical, intent(in) :: expand
-    complex(double_cplx), dimension(n,n), intent(out) :: Mk
+    real(double), intent(out) :: arg, logabs
 
     integer :: a, b, id, i1, i2, j1, o, na, nbb, mu, stat
     real(double), dimension(3) :: cell, kb, d
     real(double) :: t
     complex(double_cplx) :: ph
-    complex(double_cplx), allocatable, dimension(:,:) :: Ak, Wk
+    complex(double_cplx), allocatable, dimension(:,:) :: Ak, Wk, Mk
 
     cell = (/r_super_x, r_super_y, r_super_z/)
     kb = k2 - half*dk
-    allocate(Ak(nb,nb), Wk(nb,n), STAT=stat)
+    allocate(Ak(nb,nb), Wk(nb,n), Mk(n,n), STAT=stat)
     if(stat/=0) call cq_abort("Berry phase: cannot allocate the link matrices ", nb, n)
     Ak = cmplx(zero,zero,double_cplx)
     ! Sum over the stored pair blocks (a, b, L)
@@ -1981,9 +1995,10 @@ contains
          cmplx(zero,zero,double_cplx), Wk, nb)
     call zgemm('C','N', n, n, nb, cmplx(one,zero,double_cplx), C1, size(C1,1), Wk, nb, &
          cmplx(zero,zero,double_cplx), Mk, n)
-    deallocate(Ak, Wk)
+    call det_phase(Mk, n, arg, logabs)
+    deallocate(Ak, Wk, Mk)
     return
-  end subroutine link_matrix
+  end subroutine matrix_overlap_phase
 
   ! -----------------------------------------------------------
   ! Subroutine det_phase
@@ -2383,8 +2398,8 @@ contains
           if(ios/=0) call bad("unreadable Direction line")
           if(alpha<1 .or. alpha>3) call bad("Direction index must be 1, 2 or 3")
           if(have_dir(alpha)) call bad("duplicate Direction")
-          if(nstr/=run%mesh(1+mod(alpha,3))*run%mesh(1+mod(alpha+1,3))) &
-               call bad("number of strings does not match Mesh")
+          if(nstr<1 .or. real(nstr,double)/=real(run%mesh(1+mod(alpha,3)),double)* &
+               real(run%mesh(1+mod(alpha+1,3)),double)) call bad("number of strings does not match Mesh")
           run%dir(alpha)%nstr = nstr
           allocate(run%dir(alpha)%kperp(2,nstr), run%dir(alpha)%x(nstr,run%nspin))
           do i = 1, nstr
@@ -2401,6 +2416,14 @@ contains
           have_dir(alpha) = .true.
        case('End')
           call fields(1)
+          ! Nothing but blank and comment lines may follow
+          do
+             read(lun,'(a)',iostat=ios) line
+             if(ios<0) exit
+             if(ios>0) call bad("unreadable line after End")
+             line = adjustl(line)
+             if(len_trim(line)>0 .and. line(1:1)/='#') call bad("record after End: "//trim(line))
+          end do
           exit
        case default
           call bad("unknown keyword "//trim(key))
