@@ -89,4 +89,10 @@ module local
   character(len=256), dimension(:), allocatable :: berry_runs
   real(double) :: bec_disp_tol                   ! smallest displacement recognised (bohr)
   logical :: flag_bec_asr                        ! apply ASR correction to output files
+  ! Displaced runs for the Born effective charges (displace_module)
+  real(double) :: bec_delta                      ! displacement (bohr)
+  character(len=80) :: bec_directory             ! directory to create
+  character(len=80) :: bec_coord_file            ! IO.Coordinates
+  logical :: flag_bec_one_sided                  ! only +delta
+  integer, dimension(:), allocatable :: bec_atoms ! atoms to move (not allocated: all)
 end module local

@@ -10,6 +10,7 @@ program ConvertCharge
   use memory_module,     only: init_reg_mem
   use stm
   use berry, only: process_berry, process_pol_difference, process_bec
+  use displace, only: process_displacements
 
   implicit none
 
@@ -78,6 +79,9 @@ program ConvertCharge
   else if(i_job==11) then ! Born effective charges
      write(*,fmt='(2x,"Calculating Born effective charges by finite differences"/)')
      call process_bec
+  else if(i_job==12) then ! Displaced runs for the Born effective charges
+     write(*,fmt='(2x,"Creating the displaced runs for Born effective charges"/)')
+     call process_displacements
   end if
   ! Read eigenvalues and calculate weight for bands by kpt
   !if(flag_only_charge) then

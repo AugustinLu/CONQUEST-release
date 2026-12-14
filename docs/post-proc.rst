@@ -730,32 +730,33 @@ every atom and Cartesian direction, two runs with that atom moved by
    SCF).  Run CONQUEST there, then ``PostProcessCQ`` with ``Process.Job
    pol``, and check that the SCF converged, that the number of occupied
    bands is right and that the gap is open.
-2. *Create the displaced runs* with the script
-   ``tools/PostProcessing/make_bec_displacements.py`` of the CONQUEST
-   source (it needs Python 3 and nothing else; ``--help`` lists the
-   options).  It only writes input files and does not start CONQUEST::
+2. *Create the displaced runs.*  In ``ref_dir``, replace ``Process.Job
+   pol`` by::
 
-      python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
+      Process.Job dis
+      Process.BECDelta 0.02
 
-   This makes the new directory ``bec_dir`` with ``ref`` (undisplaced) and
+   and run ``PostProcessCQ`` again (one process).  It only writes input
+   files and does not start CONQUEST.  This makes the new directory
+   ``ref_dir/bec`` with ``ref`` (undisplaced) and
    two directories for each atom and direction, e.g. ``a0001_x_p`` and
    ``a0001_x_m`` for atom 1 moved by :math:`+\delta` and :math:`-\delta`
    along x (:math:`\delta` in bohr).  Each is ready to run.
 3. *Run CONQUEST, then PostProcessCQ* (one process, ``Process.Job pol`` is
    already set) in ``ref`` and in every ``a*`` directory.
-4. *Combine:* run ``PostProcessCQ`` in ``bec_dir`` itself, whose
-   ``Conquest_input`` the script has written with ``Process.Job bec`` and
+4. *Combine:* run ``PostProcessCQ`` in ``bec`` itself, whose
+   ``Conquest_input`` was written in step 2 with ``Process.Job bec`` and
    the list of runs.  The tensors are printed and written to
-   ``BEC_tensors.json`` and ``BEC_extended.xyz`` in ``bec_dir``.
+   ``BEC_tensors.json`` and ``BEC_extended.xyz`` in ``bec``.
 
-Steps 3 and 4 as a bash script (save it to a file; it stops at the first
+Steps 3 and 4 as a bash script for ``ref_dir`` (save it to a file; it stops at the first
 failure, so that step 4 never uses an incomplete set of runs)::
 
    set -e
-   for d in bec_dir/ref bec_dir/a*; do
+   for d in bec/ref bec/a*; do
       (cd "$d"; mpirun Conquest; PostProcessCQ)
    done
-   cd bec_dir
+   cd bec
    PostProcessCQ
 
 After a failure, delete ``BerryPolarisation.dat`` in the directory
@@ -827,23 +828,30 @@ SCF to 1e-6 Ha (the density file holds about six significant digits).
    Process.BECDispTolerance real (default: 1e-5 bohr; smaller changes are ignored)
    Process.BECApplyASR boolean (default: F; ASR-corrected tensors in BEC_extended.xyz)
 
-The script ``make_bec_displacements.py`` (step 2 above) creates
-the displaced run directories from a reference directory, sets
-``Process.Job pol`` and ``Process.BerryDirection 0`` in each, and writes
-a ``Conquest_input`` with the ``Process.PolarisationRuns`` block for the
-final step.  The displaced coordinates are written to the base name of
-``IO.Coordinates`` in each directory, ``IO.Coordinates`` is set to it and
-any ``Process.Coordinates`` is removed, so that CONQUEST and
-``PostProcessCQ`` read the same structure.  Keywords are replaced under
-any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored;
-``Keyword=value`` is the same as ``Keyword value``).
-By default the ``*.ion`` files of the reference are copied, and with
-``General.PAOFromFiles T`` the ion files named in
-``ChemicalSpeciesLabel``; ``--copy`` lists other files, which keep their
-path relative to the reference directory and may not name a generated
-file or lie outside that directory.  ``Process.BerryFile``, if set, must
-be a plain file name, since each run needs its own data file.  The output
-directory must not exist.
+``Process.Job dis`` (step 2 above) runs in the directory of the reference
+calculation and reads these keywords:
+
+::
+
+   Process.BECDelta real (default: 0.02 bohr, whatever the units of the coordinates)
+   Process.BECDirectory string (default: bec; the directory to create, which must not exist)
+   Process.BECOneSided boolean (default: F; T: only +delta, forward differences)
+   %block Process.BECAtoms (default: all atoms; otherwise one atom number per line)
+
+Each run directory gets the coordinates, the ion files of the species and a
+``Conquest_input`` that is a copy of the reference one, with
+``IO.Coordinates``, ``Process.Job pol`` and ``Process.BerryDirection 0`` set
+at the end and their earlier occurrences removed, like the keywords above and
+``Process.Coordinates``: CONQUEST and ``PostProcessCQ`` then read the
+same structure.  The structure is the one in ``IO.Coordinates``, also
+if ``Process.Coordinates`` names another file.  Ion files given with a
+full path in ``ChemicalSpeciesLabel`` (``General.PAOFromFiles T``) are not
+copied.  Any other file that CONQUEST needs must be copied by hand.
+``Process.BerryFile``, if set, must be a plain file name, since each run
+needs its own data file.  The job stops before creating anything if the
+reference input is not suitable for ``Process.Job pol`` (no Monkhorst-Pack mesh,
+no wavefunction output, blips or multi-site support functions, a cell that
+is not orthorhombic).
 
 Go to :ref:`top <post-proc>`.
 

@@ -157,6 +157,8 @@ contains
        i_job = 10 ! Polarisation change and mode effective charge
     else if(leqi(job,'bec')) then
        i_job = 11 ! Born effective charges by finite differences
+    else if(leqi(job,'dis')) then
+       i_job = 12 ! Create the displaced runs for job bec
     end if
     !
     charge_stub = fdf_string(80,'Process.ChargeStub','chden')
@@ -207,7 +209,7 @@ contains
     E_wf_min = fdf_double('IO.min_wf_E',zero)
     E_wf_max = fdf_double('IO.max_wf_E',zero)
     if(i_job==9) call read_wf_output_spec ! Bands written out by Conquest
-    if(i_job==9 .or. i_job==10 .or. i_job==11) call read_berry_input
+    if(i_job>=9 .and. i_job<=12) call read_berry_input
     if(i_job==3 .or. i_job==4 .or. i_job==5 .or. i_job==8) then ! Band-resolved charge or STM
        ! Read in details of bands output from Conquest
        call read_wf_output_spec
@@ -489,7 +491,7 @@ contains
     character(len=10) :: basis_string
 
     berry_file = fdf_string(80,'Process.BerryFile','BerryPolarisation.dat')
-    if(i_job==9) then
+    if(i_job==9 .or. i_job==12) then
        ! The coefficients must be on the PAOs.  PostProcessCQ sets the number of
        ! support functions to the PAO count itself, so the basis is checked here.
        basis_string = fdf_string(10,'Basis.BasisSet','PAOs')
@@ -504,6 +506,8 @@ contains
        ! The k-point mesh, rebuilt exactly as in Conquest (initial_read_module)
        mp_mesh = fdf_boolean('Diag.MPMesh',.false.)
        if(.not.mp_mesh) call cq_abort("Berry phase needs a Monkhorst-Pack mesh (Diag.MPMesh T)")
+    end if
+    if(i_job==9) then
        flag_gamma = fdf_boolean('Diag.GammaCentred',.false.)
        dk = fdf_double('Diag.dk',zero)
        if(dk>zero) then
@@ -555,6 +559,8 @@ contains
        else
           call cq_abort("Process.BerryOverlap must be grid, matrix, expand or analytic: "//trim(berry_overlap))
        end if
+    else if(i_job==12) then
+       call read_displacement_input
     else
        ! Directories holding the data files, one per line (first = reference)
        if(fdf_block('Process.PolarisationRuns')) then
@@ -585,6 +591,51 @@ contains
     end if
     return
   end subroutine read_berry_input
+
+  ! Input for the displaced runs (Process.Job dis)
+  subroutine read_displacement_input
+
+    use local, only: bec_delta, bec_directory, bec_coord_file, flag_bec_one_sided, bec_atoms, bec_disp_tol
+    use input_module
+    use numbers
+    use io_module, only: pdb_format
+    use GenComms, only: cq_abort, cq_warn
+
+    implicit none
+
+    character(len=80) :: proc_coords
+    character(len=6) :: run_type
+    integer :: i, n, ios
+
+    if(pdb_format) call cq_abort("Process.Job dis needs a Conquest coordinate file (IO.PdbIn F)")
+    ! The runs would give no wavefunctions, and job pol would stop in every one of them
+    if(.not.fdf_boolean('IO.outputWF',.false.)) call cq_abort("Process.Job dis: the reference input does not "// &
+         "write the wavefunctions that job pol needs (IO.outputWF T)")
+    run_type = fdf_string(6,'AtomMove.TypeOfRun','static')
+    if(.not.leqi(run_type,'static')) call cq_warn("read_displacement_input", &
+         "AtomMove.TypeOfRun is not static: the displaced atoms would move")
+    bec_coord_file = fdf_string(80,'IO.Coordinates',' ')
+    proc_coords = fdf_string(80,'Process.Coordinates',bec_coord_file)
+    if(proc_coords/=bec_coord_file) call cq_warn("read_displacement_input", "The structure in IO.Coordinates "// &
+         "is used, not the one in Process.Coordinates (which is removed from the new inputs)")
+    bec_directory = fdf_string(80,'Process.BECDirectory','bec')
+    bec_delta = fdf_double('Process.BECDelta',0.02_double)
+    bec_disp_tol = fdf_double('Process.BECDispTolerance',1.0e-5_double)
+    if(.not.(bec_delta>bec_disp_tol .and. bec_delta<=huge(zero))) call cq_abort( &
+         "Process.BECDelta (bohr) must be larger than Process.BECDispTolerance ", bec_delta, bec_disp_tol)
+    flag_bec_one_sided = fdf_boolean('Process.BECOneSided',.false.)
+    if(fdf_block('Process.BECAtoms')) then
+       n = 1 + block_end - block_start
+       if(n<1) call cq_abort("Process.BECAtoms: no atoms given (one number per line)")
+       allocate(bec_atoms(n))
+       do i = 1, n
+          read(unit=input_array(block_start+i-1),fmt=*,iostat=ios) bec_atoms(i)
+          if(ios/=0) call cq_abort("Process.BECAtoms: cannot read "//trim(input_array(block_start+i-1)))
+       end do
+       call fdf_endblock
+    end if
+    return
+  end subroutine read_displacement_input
 
   ! We read in the block positions
   subroutine read_block_input
