@@ -20,12 +20,22 @@ PostProcessCQ both read the displaced structure.  A Conquest_input for the
 final ``Process.Job bec`` step is written to the output directory, with
 the Process.PolarisationRuns block listing the reference first.  Keywords
 are replaced with CONQUEST's label matching (case and the characters
-``.``, ``_``, ``-`` ignored): every earlier occurrence is removed.
+``.``, ``_``, ``-`` ignored; ``Keyword = value`` and ``Keyword=value`` are
+the same as ``Keyword value``): every earlier occurrence is removed.
 
-Workflow:
-    make_bec_displacements.py REF OUT --delta 0.02
-    for d in OUT/ref OUT/a*; do (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"; done
-    cd OUT && PostProcessCQ          # Process.Job bec
+Workflow (a bash script; it stops at the first failure, so that the last step
+never uses an incomplete or older set of runs):
+    set -e
+    python3 make_bec_displacements.py REF OUT --delta 0.02
+    for d in OUT/ref OUT/a*; do
+        (cd "$d"; mpirun Conquest; PostProcessCQ)
+    done
+    cd OUT
+    PostProcessCQ          # Process.Job bec
+
+After a failure, delete Process.BerryFile (default BerryPolarisation.dat) in
+the directory concerned if it is there, repeat the two commands in it and in
+those after it, then run the last step.
 
 The reference Conquest_input must already be set up for the Berry phase:
 static diagonalisation, Diag.MPMesh, and IO.outputWF with IO.maxnoWF and a
@@ -44,9 +54,54 @@ import sys
 BOHR_TO_ANG = 0.52917721067  # as CONQUEST units.module.f90
 
 
-def strip_comment(line):
-    """Remove a trailing CONQUEST comment (!, # or ;)."""
-    return re.split(r"[!#;]", line, maxsplit=1)[0]
+# Characters of CONQUEST's tokens besides letters and digits (fdf_parse in
+# input_module.f90); '<' is a token by itself, everything else separates
+TOKEN_CHARS = set("$%&*+-./@^_~")
+
+
+def fdf_tokens(line):
+    """Tokens of an input line as (start, end) slices, split as CONQUEST's
+    fdf_parse does: '=', ':', ',' and other characters outside TOKEN_CHARS
+    separate tokens like blanks, '!', '#' and ';' start a comment, and a
+    quoted string is one token without its delimiters (to the end of the line if
+    it is not closed)."""
+    toks, in_token, quote = [], False, None
+    for i, c in enumerate(line.rstrip()):
+        if quote:
+            if c == quote:
+                quote, in_token = None, False
+            else:
+                toks[-1][1] = i + 1
+        elif c in "!#;":
+            break
+        elif (c.isascii() and c.isalnum()) or c in TOKEN_CHARS or (c in "\"'`" and in_token):
+            if not in_token:
+                in_token = True
+                toks.append([i, i])
+            toks[-1][1] = i + 1
+        elif c == "<":
+            toks.append([i, i + 1])
+            in_token = False
+        elif c in "\"'`":
+            quote, in_token = c, True
+            toks.append([i + 1, i + 1])
+        else:
+            in_token = False
+    return [(a, b) for a, b in toks]
+
+
+def token_strings(line):
+    return [line[a:b] for a, b in fdf_tokens(line)]
+
+
+def directive(line):
+    """('block', name) or ('endblock', name) if the line opens or closes a
+    block, else (None, ''); compared as tokens, as CONQUEST does."""
+    toks = token_strings(line) + ["", ""]
+    first = toks[0].lower()
+    if first in ("%block", "%endblock"):
+        return first[1:], norm_label(toks[1])
+    return None, ""
 
 
 def norm_label(label):
@@ -55,76 +110,63 @@ def norm_label(label):
 
 
 def read_keywords(path):
-    """Keyword -> value (first occurrence, CONQUEST label matching); block contents skipped."""
+    """Keyword -> (first value token, whole value as fdf_string returns it) of the
+    first occurrence (CONQUEST label matching); block contents skipped.  A
+    keyword alone on its line is true, as for fdf_boolean."""
     keys = {}
     in_block = False
     with open(path) as fh:
         for raw in fh:
-            line = strip_comment(raw).strip()
-            if not line:
+            kind, _ = directive(raw)
+            if kind:
+                in_block = kind == "block"
                 continue
-            low = line.lower()
-            if low.startswith("%block"):
-                in_block = True
+            toks = fdf_tokens(raw)
+            if in_block or not toks:
                 continue
-            if low.startswith("%endblock"):
-                in_block = False
-                continue
-            if in_block or line.startswith("%"):
-                continue
-            parts = line.split(None, 1)
-            keys.setdefault(norm_label(parts[0]), parts[1].strip() if len(parts) > 1 else "T")
+            value = ("T", "T")
+            if len(toks) > 1:
+                value = (raw[toks[1][0]:toks[1][1]], raw[toks[1][0]:toks[-1][1]])
+            keys.setdefault(norm_label(raw[toks[0][0]:toks[0][1]]), value)
     return keys
 
 
-def get(keys, name, default=None):
-    return keys.get(norm_label(name), default)
+def first_token(keys, name, default=None):
+    """First value token of a keyword (logicals, integers, units)."""
+    return keys.get(norm_label(name), (default, default))[0]
 
 
-def first_token(value):
-    """First value token as CONQUEST's FDF tokenizer gives it: a quoted string
-    (single or double quotes) is one token without its delimiters."""
-    if value is None:
-        return None
-    v = value.strip()
-    if v[:1] in ("'", '"'):
-        end = v.find(v[0], 1)
-        if end < 0:
-            sys.exit(f"Unclosed quote in value {value!r}")
-        return v[1:end]
-    return v.split()[0] if v else ""
-
-
-def fdf_string_value(value):
-    """String value as CONQUEST's fdf_string returns it: the rest of the line
-    (a file name may contain spaces), without the delimiters if the whole value
-    is one quoted string."""
-    if value is None:
-        return None
-    v = value.strip()
-    if len(v) >= 2 and v[0] in "'\"`" and v[-1] == v[0] and v[0] not in v[1:-1]:
-        return v[1:-1]
-    if any(q in v for q in "'\"`"):
-        sys.exit(f"Unsupported quoting in value {value!r}")
-    return v
+def string_value(keys, name, default=None):
+    """Value of a keyword as CONQUEST's fdf_string returns it (file names):
+    everything after the label, without the delimiters of a quoted string,
+    so a file name may contain spaces, quoted or not."""
+    return keys.get(norm_label(name), (default, default))[1]
 
 
 def read_block(path, name):
-    """Lines of the first block ``name`` (CONQUEST label matching), comments removed."""
+    """Lines of the first block ``name`` (CONQUEST label matching); blank lines
+    and lines starting with '#' are dropped, as by CONQUEST's input loader."""
     lines, inside = [], False
     with open(path) as fh:
         for raw in fh:
-            line = strip_comment(raw).strip()
-            low = line.lower()
-            if low.startswith("%endblock"):
+            kind, label = directive(raw)
+            if kind == "block":
+                inside = label == norm_label(name)
+            elif kind == "endblock":
                 if inside:
                     return lines
-            elif low.startswith("%block"):
-                parts = line.split()
-                inside = len(parts) > 1 and norm_label(parts[1]) == norm_label(name)
-            elif inside and line:
-                lines.append(line)
+            elif inside and raw.strip() and not raw.lstrip().startswith("#"):
+                lines.append(raw.strip())
     return lines if inside else []
+
+
+def list_fields(line, n):
+    """First n fields of a block line, as CONQUEST's list-directed read splits
+    them: blanks separate, quoted strings are kept whole."""
+    lex = shlex.shlex(line, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = lex.escape = ""
+    return [tok for _, tok in zip(range(n), lex)]
 
 
 def relative_inside(path, what):
@@ -139,14 +181,15 @@ def relative_inside(path, what):
 
 
 def fdf_quote(value):
-    """Value written so that fdf_string reads it back unchanged."""
+    """Value written so that fdf_string reads it back unchanged (in quotes if it
+    holds a character that separates CONQUEST's tokens)."""
     if any(c in value for c in "'\"`!#;<"):
         sys.exit(f"File name {value!r} contains a quote or one of ! # ; < (not usable in Conquest_input)")
-    return f'"{value}"' if re.search(r"\s", value) else value
+    plain = all((c.isascii() and c.isalnum()) or c in TOKEN_CHARS for c in value)
+    return value if plain else f'"{value}"'
 
 
-def is_true(value):
-    tok = first_token(value)
+def is_true(tok):
     return tok is not None and tok.lower() in ("t", "true", ".true.", "y", "yes")
 
 
@@ -223,22 +266,20 @@ def set_keys(text, keys, blocks=()):
     skipping = False
     in_block = False
     for raw in text.splitlines():
-        line = strip_comment(raw).strip()
-        low = line.lower()
-        if low.startswith("%block"):
-            name = line.split()[1] if len(line.split()) > 1 else ""
+        kind, label = directive(raw)
+        if kind == "block":
             in_block = True
-            skipping = norm_label(name) in want_blocks
+            skipping = label in want_blocks
             if skipping:
                 continue
-        elif low.startswith("%endblock"):
+        elif kind == "endblock":
             in_block = False
             if skipping:
                 skipping = False
                 continue
         elif skipping:
             continue
-        elif line and not in_block and norm_label(line.split()[0]) in want:
+        elif not in_block and norm_label((token_strings(raw) + [""])[0]) in want:
             continue
         out.append(raw)
     new = [f"{k} {v}" for k, v in want.values() if v is not None]
@@ -295,18 +336,17 @@ def main():
         sys.exit("--delta must be a positive number (bohr)")
     inp = os.path.join(args.ref, "Conquest_input")
     keys = read_keywords(inp)
-    coord_path = get(keys, "IO.Coordinates")
+    coord_path = string_value(keys, "IO.Coordinates")
     if coord_path is None:
         sys.exit("IO.Coordinates not found in " + inp)
-    coord_path = fdf_string_value(coord_path)
-    proc_coords = fdf_string_value(get(keys, "Process.Coordinates"))
+    proc_coords = string_value(keys, "Process.Coordinates")
     if proc_coords is not None and proc_coords != coord_path:
         print(f"Note: Process.Coordinates {proc_coords} in REF is removed; PostProcessCQ "
               "will read the displaced IO.Coordinates file")
-    if is_true(get(keys, "IO.PdbIn", "F")):
+    if is_true(first_token(keys, "IO.PdbIn", "F")):
         sys.exit("PDB coordinate input (IO.PdbIn T) is not supported; use a CONQUEST coordinate file")
-    frac = is_true(get(keys, "IO.FractionalAtomicCoords", "T"))
-    units = (first_token(get(keys, "General.DistanceUnits", "bohr")) or "bohr").lower()
+    frac = is_true(first_token(keys, "IO.FractionalAtomicCoords", "T"))
+    units = (first_token(keys, "General.DistanceUnits", "bohr") or "bohr").lower()
     to_file = 1.0  # bohr -> file distance units
     if units.startswith("a") and not units.startswith("a0"):
         to_file = BOHR_TO_ANG  # file distances in Angstrom
@@ -321,14 +361,14 @@ def main():
         frac_step = inverse3(cell)
     # Every run writes its own data file, read back by the bec step from each
     # run directory: the name must not lead out of the directory
-    berry_file = fdf_string_value(get(keys, "Process.BerryFile"))
+    berry_file = string_value(keys, "Process.BerryFile")
     if berry_file is not None and (berry_file in ("", ".", "..") or "/" in berry_file
                                    or os.sep in berry_file):
         sys.exit(f"Process.BerryFile {berry_file!r}: give a plain file name (no directory); "
                  "each run directory needs its own data file")
-    berry_dir = get(keys, "Process.BerryDirection")
-    if berry_dir is not None and first_token(berry_dir) != "0":
-        print(f"Note: Process.BerryDirection {first_token(berry_dir)} in REF is replaced by 0 "
+    berry_dir = first_token(keys, "Process.BerryDirection", "0")
+    if berry_dir != "0":
+        print(f"Note: Process.BerryDirection {berry_dir} in REF is replaced by 0 "
               "(BEC needs all three directions)")
 
     selection = parse_atoms(args.atoms, len(atoms)) if args.atoms else list(range(1, len(atoms) + 1))
@@ -345,10 +385,10 @@ def main():
         copies = sorted(f for f in os.listdir(args.ref) if f.endswith(".ion"))
     copies = [relative_inside(f, "--copy") for f in copies]
     # Ion files named in ChemicalSpeciesLabel (General.PAOFromFiles T)
-    if is_true(get(keys, "General.PAOFromFiles", "F")):
+    if is_true(first_token(keys, "General.PAOFromFiles", "F")):
         for line in read_block(inp, "ChemicalSpeciesLabel"):
             try:
-                toks = shlex.split(line)
+                toks = list_fields(line, 4)
             except ValueError:
                 sys.exit(f"Cannot read ChemicalSpeciesLabel line {line!r}")
             if len(toks) < 4:
@@ -376,7 +416,10 @@ def main():
     common = {"IO.Coordinates": fdf_quote(coord_name), "Process.Coordinates": None}
     run_text = set_keys(text, dict(common, **{"Process.Job": "pol", "Process.BerryDirection": "0"}))
 
-    os.makedirs(args.out, exist_ok=False)
+    try:
+        os.makedirs(args.out)
+    except FileExistsError:
+        sys.exit(f"{args.out} exists; choose a new directory")
     runs = []
 
     def make_run(name, new_atoms):

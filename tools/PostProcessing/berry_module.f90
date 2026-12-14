@@ -100,6 +100,16 @@ module berry
   type(pao_table), allocatable, dimension(:), save :: tables
   logical, save :: tables_built = .false.
 
+  ! Overlap matrix between PAOs for the orthonormality check, one block per pair
+  ! of atoms in range: atom a and atom b displaced from it by pr_d (including
+  ! the lattice vector).  Element (nu,mu) of pair p is at
+  ! pr_off(p) + nu + (mu-1)*bnp(a)
+  integer, save :: nb = 0, n_pair = 0
+  integer, allocatable, dimension(:), save :: boff, bnp   ! basis offset and PAO count per atom
+  integer, allocatable, dimension(:), save :: pr_a, pr_b, pr_off
+  real(double), allocatable, dimension(:,:), save :: pr_d
+  real(double), allocatable, dimension(:), save :: Sblk
+
   integer, parameter :: berry_format = 2  ! 1: orthorhombic (Cell), 2: Lattice
   real(double), parameter :: kmatch_tol = 1.0e-3_double     ! fractional k tolerance
   real(double), parameter :: string_spread_warn = 0.25_double ! in units of 2pi
@@ -192,6 +202,9 @@ contains
          &" MB")') mem_psi, mem_coef
     if(berry_max_mem_mb>zero .and. mem_base>berry_max_mem_mb) call cq_abort( &
          "Berry phase: estimated memory (MB) exceeds Process.BerryMaxMemoryMB ", mem_base, berry_max_mem_mb)
+    ! Do the coefficients belong to these atomic positions?  Done before the
+    ! work arrays above are allocated
+    call check_orthonormality(mem_coef, nocc)
     ! PAO values on the grid, reused for every k-point if they fit within
     ! Process.BerryTableMB and what Process.BerryMaxMemoryMB leaves
     mem_tab = berry_table_mb
@@ -292,14 +305,15 @@ contains
   ! -----------------------------------------------------------
   !
   ! Number of occupied bands per spin; checks that the system is an insulator
-  ! with the same occupation at every k-point, and that the coefficients of
-  ! all occupied bands were written out by CONQUEST.
+  ! with the same occupation at every k-point (from the Fermi level, and from
+  ! the occupations in eigenvalues.dat), and that the coefficients of all
+  ! occupied bands were written out by CONQUEST.
   !
   subroutine find_occupied_bands(nocc)
 
     use numbers
-    use local, only: nkp, efermi, eigenvalues, n_bands_total, band_active_kp, band_full_to_active, &
-         berry_nocc_in, berry_net_charge
+    use local, only: nkp, efermi, eigenvalues, occupations, n_bands_total, band_active_kp, &
+         band_full_to_active, berry_nocc_in, berry_net_charge, occ_missing
     use global_module, only: nspin, ni_in_cell, species_glob
     use species_module, only: charge
     use units, only: HaToeV
@@ -309,8 +323,13 @@ contains
 
     integer, dimension(2), intent(out) :: nocc
 
+    ! Largest occupation error accepted; smaller ones visible in the four
+    ! decimals of eigenvalues.dat give a warning
+    real(double), parameter :: occ_tol = 0.01_double, occ_warn = 5.0e-5_double
     integer :: i_spin, i_kp, i_band, n, n_lo, n_hi, n_first, kp_change, n_change
-    real(double) :: n_elec, homo, lumo
+    integer, dimension(2) :: where_worst
+    character(len=80) :: loc
+    real(double) :: n_elec, homo, lumo, target_occ, dev, worst
     character(len=*), parameter :: sub_name = "find_occupied_bands"
 
     nocc = 0
@@ -368,6 +387,33 @@ contains
        else
           write(*,fmt='(4x,"Spin ",i1,": ",i6," occupied bands; HOMO ",f12.6," Ha")') &
                i_spin, nocc(i_spin), homo
+       end if
+       ! Occupations of the SCF (smearing): the Berry phase takes the first nocc
+       ! bands as full and the others as empty
+       worst = zero
+       where_worst = 0
+       do i_kp = 1, nkp
+          do i_band = 1, n_bands_total
+             target_occ = zero
+             if(i_band<=nocc(i_spin)) target_occ = one
+             dev = abs(occupations(i_band,i_kp,i_spin) - target_occ)
+             if(occupations(i_band,i_kp,i_spin)/=occ_missing .and. dev>worst) then
+                worst = dev
+                where_worst = (/i_kp, i_band/)
+             end if
+          end do
+       end do
+       if(any(occupations(:,:,i_spin)==occ_missing)) call cq_warn(sub_name, &
+            "No occupations in eigenvalues.dat for some bands: fractional occupation not checked there. Spin ", i_spin)
+       if(worst>occ_warn) then
+          write(loc,'("spin ",i1,", k-point ",i6,", band ",i6)') i_spin, where_worst
+          ! (small margin: the occupations have four decimals)
+          if(worst>occ_tol+1.0e-6_double .and. berry_nocc_in(i_spin)==0) call cq_abort("Berry phase: "// &
+               "fractional occupations in eigenvalues.dat ("//trim(loc)//"): the bands taken as occupied are "// &
+               "not those of the SCF (smearing too large for the gap, or a metal). Process.BerryNumOccupied "// &
+               "(and Process.BerryNumOccupiedDown) override this. Difference from 0 or 1, limit ", worst, occ_tol)
+          call cq_warn(sub_name, "Fractional occupations in eigenvalues.dat ("//trim(loc)//"): the SCF density is "// &
+               "not that of the occupied bands used here; check the smearing and the gap. Difference ", worst)
        end if
        ! Coefficients present?
        do i_band = 1, nocc(i_spin)
@@ -859,9 +905,546 @@ contains
        logabs = logabs + log(abs(MT(i,i)))
        if(ipiv(i)/=i) arg = arg + pi
     end do
+    if(.not.(abs(arg)<=huge(arg) .and. abs(logabs)<=huge(logabs))) call cq_abort( &
+         "Berry phase: overlap determinant between neighbouring k-points is not a finite number")
     deallocate(ph, Bp, MT, ipiv)
     return
   end subroutine overlap_phase
+
+  ! -----------------------------------------------------------
+  ! Subroutine check_memory
+  ! -----------------------------------------------------------
+  !
+  ! Aborts if the estimated memory in use (MB) exceeds Process.BerryMaxMemoryMB
+  !
+  subroutine check_memory(mb, what)
+
+    use numbers
+    use local, only: berry_max_mem_mb
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    real(double), intent(in) :: mb
+    character(len=*), intent(in) :: what
+
+    if(berry_max_mem_mb>zero .and. mb>berry_max_mem_mb) call cq_abort("Berry phase: estimated memory "// &
+         "(MB) with the "//what//" exceeds Process.BerryMaxMemoryMB ", mb, berry_max_mem_mb)
+    return
+  end subroutine check_memory
+
+  ! -----------------------------------------------------------
+  ! Subroutine build_overlap_pairs
+  ! -----------------------------------------------------------
+  !
+  ! Overlap matrix S between the PAOs of every pair of atoms in range (atom a
+  ! at tau_a, atom b in the cell L at tau_b + A L, any lattice A), as two-centre
+  ! integrals without the grid (the overlap part of the release branch's
+  ! build_pair_matrices_analytic).  With f(r) = A(r) Y_lm(r^) (A including r^l,
+  ! real harmonics) the Fourier transform is 4 pi (-i)^l At(k) Y_lm(k^),
+  ! At(k) = int r^2 A(r) j_l(kr) dr, and
+  !   <f_a|f_b(. - d)> = 8 sum_LM i^(la-lb-L) G(la ma, lb mb, L M) Y_LM(d^)
+  !                      int k^2 At_a(k) Bt_b(k) j_L(kd) dk,
+  ! G = int Y Y Y dOmega, integrated with CONQUEST's real harmonics
+  ! (re_sph_hrmnc) on an exact product quadrature; the radial integrals are
+  ! tabulated against d.  Only the separations d depend on the lattice.
+  !
+  subroutine build_overlap_pairs(mem_base)
+
+    use numbers
+    use global_module, only: ni_in_cell, atom_coord, species_glob, lat_vec, lat_vec_inv
+    use species_module, only: n_species, nsf_species
+    use pao_format, only: pao
+    use angular_coeff_routines, only: re_sph_hrmnc, convert_basis
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    real(double), intent(in) :: mem_base   ! memory in use already (MB)
+
+    integer, parameter :: nrad = 2001, nth = 16, nph = 32, lang = 6  ! exact up to l = 3
+    real(double), parameter :: kmax = 40.0_double, dd = 0.02_double
+    integer :: sp, l, nz, i, j, k, nt, nd, ta, tb, LL, MM, p, a, b, i1, i2, i3, pass
+    integer :: la, ma, lb, mb, nza, nzb, lmax_pao, ncol, nzmax, id, nua, mub, lt, stat, nk
+    integer, allocatable, dimension(:,:,:) :: tS       ! (sp,l,nz) -> transform index
+    real(double), allocatable, dimension(:,:) :: ft, jl, wcol
+    real(double), allocatable, dimension(:,:,:) :: tabI
+    real(double), allocatable, dimension(:) :: kk, wk, rr, wr, Ar, xq, wq, rmax_sp
+    real(double), allocatable, dimension(:,:) :: ylm   ! (lm, quadrature point)
+    real(double), allocatable, dimension(:,:,:) :: gnt ! (lm_a, lm_b, LM)
+    real(double), dimension(3) :: d, f, fmin, fmax
+    real(double) :: dk, dr, rc, del_r, dist, theta, phi, val, w, ylmd(0:lang*lang+2*lang)
+    real(double) :: mb_tab, mb_work, mb_s, r_el, reach
+    integer, dimension(3) :: nmax
+
+    ! Basis: offset and number of PAOs of every atom
+    allocate(boff(ni_in_cell), bnp(ni_in_cell))
+    nb = 0
+    do a = 1, ni_in_cell
+       boff(a) = nb
+       bnp(a) = 0
+       do l = 0, pao(species_glob(a))%greatest_angmom
+          bnp(a) = bnp(a) + (2*l+1)*pao(species_glob(a))%angmom(l)%n_zeta_in_angmom
+       end do
+       if(bnp(a)/=nsf_species(species_glob(a))) call cq_abort("Berry phase: PAO count differs from the "// &
+            "coefficients read (ion files do not match the run) on atom ", a, bnp(a))
+       nb = nb + bnp(a)
+    end do
+    lmax_pao = 0
+    nzmax = 0
+    allocate(rmax_sp(n_species))
+    rmax_sp = zero
+    do sp = 1, n_species
+       lmax_pao = max(lmax_pao, pao(sp)%greatest_angmom)
+       do l = 0, pao(sp)%greatest_angmom
+          nzmax = max(nzmax, pao(sp)%angmom(l)%n_zeta_in_angmom)
+          do nz = 1, pao(sp)%angmom(l)%n_zeta_in_angmom
+             rmax_sp(sp) = max(rmax_sp(sp), pao(sp)%angmom(l)%zeta(nz)%cutoff)
+          end do
+       end do
+    end do
+    if(2*lmax_pao>lang) call cq_abort("Berry phase: PAO angular momentum too high (limit 3) ", lmax_pao)
+    reach = two*maxval(rmax_sp)
+    ! Lattice vectors needed: |tau_b + A L - tau_a| < reach requires
+    ! |s_b,i - s_a,i + L_i| < reach |row_i(A^-1)| in fractional coordinates s
+    ! (atoms need not be inside the cell)
+    fmin = BIG
+    fmax = -BIG
+    do a = 1, ni_in_cell
+       f = matmul(lat_vec_inv, atom_coord(:,a))
+       fmin = min(fmin, f)
+       fmax = max(fmax, f)
+    end do
+    do i = 1, 3
+       nmax(i) = ceiling(reach*sqrt(dot_product(lat_vec_inv(i,:),lat_vec_inv(i,:))) + fmax(i) - fmin(i))
+    end do
+    ! Couplings G from a quadrature on the sphere (Gauss-Legendre in cos(theta),
+    ! uniform in phi), exact for the products of harmonics needed here
+    allocate(xq(nth), wq(nth), ylm((lang+1)**2, nth*nph))
+    call gauss_legendre(nth, xq, wq)
+    allocate(gnt((lmax_pao+1)**2,(lmax_pao+1)**2,(lang+1)**2))
+    gnt = zero
+    p = 0
+    do i = 1, nth
+       do j = 1, nph
+          p = p + 1
+          theta = acos(xq(i))
+          phi = twopi*real(j-1,double)/real(nph,double)
+          do l = 0, lang
+             do k = -l, l
+                ylm(l*l+l+k+1,p) = re_sph_hrmnc(l,k,theta,phi)
+             end do
+          end do
+          w = wq(i)*twopi/real(nph,double)
+          do i3 = 1, (lang+1)**2
+             do i2 = 1, (lmax_pao+1)**2
+                do i1 = 1, (lmax_pao+1)**2
+                   gnt(i1,i2,i3) = gnt(i1,i2,i3) + w*ylm(i1,p)*ylm(i2,p)*ylm(i3,p)
+                end do
+             end do
+          end do
+       end do
+    end do
+    where(abs(gnt)<1.0e-12_double) gnt = zero
+    ! Radial transforms on the k grid
+    allocate(tS(n_species,0:lmax_pao,nzmax))
+    tS = 0
+    nt = 0
+    do sp = 1, n_species
+       do l = 0, pao(sp)%greatest_angmom
+          do nz = 1, pao(sp)%angmom(l)%n_zeta_in_angmom
+             nt = nt + 1
+             tS(sp,l,nz) = nt
+          end do
+       end do
+    end do
+    ! k grid: 801 points up to kmax (dk = 0.05/bohr), refined for long pair
+    ! distances so that dk*d_max <= 1 rad (at least six points per period of
+    ! j_L(kd)); an odd number of points for Simpson's rule
+    nk = 801
+    if(reach*kmax/real(nk-1,double)>one) then
+       nk = ceiling(reach*kmax) + 1
+       if(mod(nk,2)==0) nk = nk + 1
+    end if
+    allocate(ft(nk,nt), kk(nk), wk(nk), rr(nrad), wr(nrad), Ar(nrad))
+    dk = kmax/real(nk-1,double)
+    do k = 1, nk
+       kk(k) = dk*real(k-1,double)
+    end do
+    call simpson_weights(nk, dk, wk)
+    do sp = 1, n_species
+       do l = 0, pao(sp)%greatest_angmom
+          do nz = 1, pao(sp)%angmom(l)%n_zeta_in_angmom
+             rc = pao(sp)%angmom(l)%zeta(nz)%cutoff
+             dr = rc/real(nrad-1,double)
+             call simpson_weights(nrad, dr, wr)
+             del_r = rc/real(pao(sp)%angmom(l)%zeta(nz)%length-1,double)
+             do i = 1, nrad
+                rr(i) = dr*real(i-1,double)
+                Ar(i) = pao_radial(sp,l,nz,rr(i),del_r)*rr(i)**l
+             end do
+             do k = 1, nk
+                val = zero
+                do i = 1, nrad
+                   val = val + wr(i)*rr(i)**2*Ar(i)*sph_bessel(l, kk(k)*rr(i))
+                end do
+                ft(k,tS(sp,l,nz)) = val
+             end do
+          end do
+       end do
+    end do
+    ! Radial integrals I_L(d) = int k^2 At(k) Bt(k) j_L(kd) dk for every pair of
+    ! transforms and every L up to 2 lmax, by one matrix product per L
+    nd = int(reach/dd) + 4
+    ncol = nt*nt
+    lt = 2*lmax_pao
+    mb_tab = 8.0_double*real(nd,double)*real(ncol,double)*real(lt+1,double)/1.0e6_double
+    mb_work = 8.0_double*(real(nd,double)*real(nk,double) + real(nk,double)*real(ncol,double))/1.0e6_double
+    call check_memory(mem_base + mb_tab + mb_work, "radial tables of the overlap matrix")
+    allocate(jl(nd,nk), wcol(nk,ncol), tabI(nd,ncol,0:lt), STAT=stat)
+    if(stat/=0) call cq_abort("Berry phase: cannot allocate the radial tables of the overlap matrix ", nd, ncol)
+    do k = 1, nk
+       do tb = 1, nt
+          do ta = 1, nt
+             wcol(k, ta + (tb-1)*nt) = wk(k)*kk(k)**2*ft(k,ta)*ft(k,tb)
+          end do
+       end do
+    end do
+    do LL = 0, lt
+       do k = 1, nk
+          do j = 1, nd
+             jl(j,k) = sph_bessel(LL, kk(k)*dd*real(j-1,double))
+          end do
+       end do
+       call dgemm('N','N', nd, ncol, nk, one, jl, nd, wcol, nk, zero, tabI(1,1,LL), nd)
+    end do
+    deallocate(jl, wcol)
+    ! Pairs of atoms and lattice vectors within range: count, then store
+    do pass = 1, 2
+       id = 0
+       r_el = zero
+       do i3 = -nmax(3), nmax(3)
+          do i2 = -nmax(2), nmax(2)
+             do i1 = -nmax(1), nmax(1)
+                do b = 1, ni_in_cell
+                   do a = 1, ni_in_cell
+                      d = atom_coord(:,b) + matmul(lat_vec, real((/i1,i2,i3/),double)) - atom_coord(:,a)
+                      if(sqrt(dot_product(d,d)) >= rmax_sp(species_glob(a)) + rmax_sp(species_glob(b))) cycle
+                      id = id + 1
+                      if(pass==2) then
+                         pr_a(id) = a
+                         pr_b(id) = b
+                         pr_d(:,id) = d
+                         pr_off(id) = nint(r_el)
+                      end if
+                      r_el = r_el + real(bnp(a)*bnp(b),double)
+                   end do
+                end do
+             end do
+          end do
+       end do
+       if(pass==1) then
+          n_pair = id
+          if(n_pair==0) call cq_abort("Berry phase: no overlapping pairs of basis functions found")
+          if(r_el>real(huge(1),double)) call cq_abort("Berry phase: overlap matrix too large for default "// &
+               "integer indices ", r_el)
+          mb_s = (8.0_double*r_el + 36.0_double*real(n_pair,double))/1.0e6_double
+          write(*,fmt='(4x,"Overlap matrix for the orthonormality check: ",i6," PAOs, ",i8," atom pairs; ", &
+               &f10.1," MB, radial tables ",f10.1," MB (",f10.1," MB while built)")') nb, n_pair, mb_s, mb_tab, &
+               mb_tab + mb_work
+          call check_memory(mem_base + mb_tab + mb_s, "overlap matrix")
+          allocate(pr_a(n_pair), pr_b(n_pair), pr_d(3,n_pair), pr_off(n_pair), Sblk(nint(r_el)), STAT=stat)
+          if(stat/=0) call cq_abort("Berry phase: cannot allocate the overlap matrix ", n_pair)
+          Sblk = zero
+       end if
+    end do
+    ! Matrix elements of every pair
+    do id = 1, n_pair
+       a = pr_a(id)
+       b = pr_b(id)
+       d = pr_d(:,id)
+       dist = sqrt(dot_product(d,d))
+       call convert_basis(d(1),d(2),d(3),dist,theta,phi)
+       do LL = 0, lang
+          do MM = -LL, LL
+             ylmd(LL*LL+LL+MM) = re_sph_hrmnc(LL,MM,theta,phi)
+          end do
+       end do
+       nua = 0
+       do la = 0, pao(species_glob(a))%greatest_angmom
+          do nza = 1, pao(species_glob(a))%angmom(la)%n_zeta_in_angmom
+             do ma = -la, la
+                nua = nua + 1
+                mub = 0
+                do lb = 0, pao(species_glob(b))%greatest_angmom
+                   do nzb = 1, pao(species_glob(b))%angmom(lb)%n_zeta_in_angmom
+                      do mb = -lb, lb
+                         mub = mub + 1
+                         ! Orbitals whose supports do not overlap: exactly zero
+                         if(dist >= pao(species_glob(a))%angmom(la)%zeta(nza)%cutoff + &
+                              pao(species_glob(b))%angmom(lb)%zeta(nzb)%cutoff) cycle
+                         Sblk(pr_off(id) + nua + (mub-1)*bnp(a)) = two_centre(tS(species_glob(a),la,nza), &
+                              la, la*la+la+ma+1, tS(species_glob(b),lb,nzb), lb, lb*lb+lb+mb+1)
+                      end do
+                   end do
+                end do
+             end do
+          end do
+       end do
+    end do
+    deallocate(tS, ft, kk, wk, rr, wr, Ar, xq, wq, ylm, gnt, rmax_sp, tabI)
+    return
+
+  contains
+
+    ! <f_ta Y_lm1 | f_tb Y_lm2 (. - d)> from the tables, at the current d
+    real(double) function two_centre(ta, l1, lm1, tb, l2, lm2)
+      integer, intent(in) :: ta, l1, lm1, tb, l2, lm2
+      integer :: L3, M3, col, jd
+      real(double) :: sumv, t
+      two_centre = zero
+      col = ta + (tb-1)*nt
+      ! cubic interpolation in d through points jd-1..jd+2 (index +1 for d = 0)
+      t = dist/dd
+      jd = min(max(int(t), 1), nd-3)
+      t = t - real(jd,double)
+      do L3 = abs(l1-l2), l1+l2, 2
+         sumv = zero
+         do M3 = -L3, L3
+            sumv = sumv + gnt(lm1, lm2, L3*L3+L3+M3+1)*ylmd(L3*L3+L3+M3)
+         end do
+         two_centre = two_centre + 8.0_double*real((-1)**((l1-l2-L3)/2),double)*sumv* &
+              lagrange4(tabI(jd:jd+3,col,L3), t)
+      end do
+    end function two_centre
+
+  end subroutine build_overlap_pairs
+
+  ! -----------------------------------------------------------
+  ! Subroutine check_orthonormality
+  ! -----------------------------------------------------------
+  !
+  ! The occupied bands must be orthonormal, C^H S(k) C = 1, with the overlap
+  ! matrix S of the atomic positions and PAOs read here.  Coefficients from a
+  ! run with other positions are not, although their eigenvalues can agree
+  ! with eigenvalues.dat (files of the two runs mixed up together, or
+  ! structures related by symmetry, such as +/- displacements from a centre of
+  ! inversion).  The measure is the spectral norm of C^H S C - 1 (its largest
+  ! |eigenvalue|): a wrong position of one atom is a local error, which single
+  ! matrix elements between extended bands would dilute in a large cell.  S is
+  ! the two-centre (analytic) one, so the test does not depend on the
+  ! real-space grid.  Every k-point in the files is tested; the job stops above
+  ! Process.BerryOrthoTolerance.  It is a consistency check, not a proof of
+  ! origin: a run with the same positions and PAOs but other settings, or
+  ! shifted as a whole, passes.
+  !
+  subroutine check_orthonormality(mem_base, nocc)
+
+    use numbers
+    use local, only: nkp, kx, ky, kz, evec_coeff, band_full_to_active, berry_ortho_tol
+    use global_module, only: nspin, ni_in_cell
+    use GenComms, only: cq_abort
+
+    implicit none
+
+    real(double), intent(in) :: mem_base   ! memory in use already (MB)
+    integer, dimension(2), intent(in) :: nocc
+
+    integer :: i, i_spin, i_kp, n, stat, id, a, b, na, mu, o, info
+    integer, dimension(2) :: where_worst
+    real(double) :: dev, worst, t, mb
+    real(double), dimension(3) :: kvec
+    complex(double_cplx) :: ph
+    real(double), allocatable, dimension(:) :: ev, rwork
+    complex(double_cplx), allocatable, dimension(:) :: work
+    complex(double_cplx), allocatable, dimension(:,:) :: C, SC, M
+    character(len=60) :: loc
+
+    call build_overlap_pairs(mem_base)
+    n = maxval(nocc(1:nspin))
+    mb = 8.0_double*real(size(Sblk),double) + 36.0_double*real(n_pair,double) + &
+         16.0_double*(two*real(nb,double) + real(n,double))*real(n,double)
+    call check_memory(mem_base + mb/1.0e6_double, "orthonormality check")
+    worst = zero
+    where_worst = 1
+    do i_spin = 1, nspin
+       n = nocc(i_spin)
+       allocate(C(nb,n), SC(nb,n), M(n,n), ev(n), rwork(3*n), work(2*n), STAT=stat)
+       if(stat/=0) call cq_abort("Berry phase: cannot allocate the orthonormality check ", nb, n)
+       do i_kp = 1, nkp
+          write(loc,'("spin ",i1,", k-point ",i6," of eigenvalues.dat")') i_spin, i_kp
+          do i = 1, n
+             do a = 1, ni_in_cell
+                C(boff(a)+1:boff(a)+bnp(a),i) = &
+                     evec_coeff(1:bnp(a), a, band_full_to_active(i), i_kp, i_spin)
+             end do
+          end do
+          ! S(k) C from the pair blocks, with the phases k.(tau_b + A L - tau_a)
+          ! of the Bloch sums
+          kvec = (/kx(i_kp), ky(i_kp), kz(i_kp)/)
+          SC = cmplx(zero,zero,double_cplx)
+          do id = 1, n_pair
+             a = pr_a(id)
+             b = pr_b(id)
+             na = bnp(a)
+             t = dot_product(kvec, pr_d(:,id))
+             ph = cmplx(cos(t),sin(t),double_cplx)
+             do i = 1, n
+                do mu = 1, bnp(b)
+                   o = pr_off(id) + (mu-1)*na
+                   SC(boff(a)+1:boff(a)+na,i) = SC(boff(a)+1:boff(a)+na,i) + ph*C(boff(b)+mu,i)*Sblk(o+1:o+na)
+                end do
+             end do
+          end do
+          call zgemm('C','N', n, n, nb, cmplx(one,zero,double_cplx), C, nb, SC, nb, &
+               cmplx(zero,zero,double_cplx), M, n)
+          do i = 1, n
+             M(i,i) = M(i,i) - cmplx(one,zero,double_cplx)
+          end do
+          ! The location is in the messages: stdout can be lost at an abort
+          if(.not.all(abs(M)<=huge(dev))) call cq_abort("Berry phase: C^H S C is not a finite number, "//trim(loc))
+          call zheev('N', 'U', n, M, n, ev, work, 2*n, rwork, info)
+          if(info/=0) call cq_abort("Berry phase: zheev failed in the orthonormality check, "//trim(loc), info)
+          dev = maxval(abs(ev))
+          if(dev>worst) then
+             worst = dev
+             where_worst = (/i_spin, i_kp/)
+          end if
+       end do
+       deallocate(C, SC, M, ev, rwork, work)
+    end do
+    deallocate(Sblk, pr_a, pr_b, pr_d, pr_off, boff, bnp)
+    write(loc,'("spin ",i1,", k-point ",i6," of eigenvalues.dat")') where_worst
+    write(*,fmt='(4x,"Orthonormality of the occupied bands: |C^H S C - 1| ",es10.3," (",a,"; limit ",es10.3,")")') &
+         worst, trim(loc), berry_ortho_tol
+    if(worst>berry_ortho_tol) call cq_abort("Berry phase: the occupied bands are not orthonormal with the "// &
+         "atomic positions and PAOs read here ("//trim(loc)//"). Check that Process*WF.dat, eigenvalues.dat, the "// &
+         "coordinates and the ion files are from the same run. |C^H S C - 1|, Process.BerryOrthoTolerance: ", &
+         worst, berry_ortho_tol)
+    return
+  end subroutine check_orthonormality
+
+  ! Cubic Lagrange interpolation on four equally spaced points y(1..4) at
+  ! fractional position t from point 2 (t in [0,1))
+  real(double) function lagrange4(y, t)
+    use numbers
+    real(double), dimension(4), intent(in) :: y
+    real(double), intent(in) :: t
+    real(double) :: u
+    u = t + one   ! position from point 1
+    lagrange4 = -y(1)*(u-one)*(u-two)*(u-three)/six + y(2)*u*(u-two)*(u-three)/two &
+         - y(3)*u*(u-one)*(u-three)/two + y(4)*u*(u-one)*(u-two)/six
+  end function lagrange4
+
+  ! Value of the PAO radial table (without r^l) at r, as evaluate_pao does
+  real(double) function pao_radial(sp, l, nz, r, del_r)
+    use numbers
+    use pao_format, only: pao
+    integer, intent(in) :: sp, l, nz
+    real(double), intent(in) :: r, del_r
+    integer :: j, npts
+    real(double) :: a, b, c, d, rr
+    npts = pao(sp)%angmom(l)%zeta(nz)%length
+    j = floor(r/del_r) + 1
+    pao_radial = zero
+    if(j+1<=npts) then
+       rr = real(j,double)*del_r
+       a = (rr - r)/del_r
+       b = one - a
+       c = a*(a*a - one)*del_r*del_r/six
+       d = b*(b*b - one)*del_r*del_r/six
+       pao_radial = a*pao(sp)%angmom(l)%zeta(nz)%table(j) + b*pao(sp)%angmom(l)%zeta(nz)%table(j+1) + &
+            c*pao(sp)%angmom(l)%zeta(nz)%table2(j) + d*pao(sp)%angmom(l)%zeta(nz)%table2(j+1)
+    end if
+  end function pao_radial
+
+  ! Spherical Bessel function j_l(x): series for small x, upward recursion otherwise
+  real(double) function sph_bessel(l, x)
+    use numbers
+    integer, intent(in) :: l
+    real(double), intent(in) :: x
+    integer :: n, i
+    real(double) :: j0, j1, j2, term, sumv, x2, df
+    if(x < real(l,double) + one) then
+       ! x^l/(2l+1)!! sum_n (-x^2/2)^n / (n! (2l+3)(2l+5)...(2l+2n+1))
+       df = one
+       do i = 1, l
+          df = df*real(2*i+1,double)
+       end do
+       x2 = half*x*x
+       term = one
+       sumv = one
+       do n = 1, 40
+          term = -term*x2/(real(n,double)*real(2*l+2*n+1,double))
+          sumv = sumv + term
+          if(abs(term) < 1.0e-17_double*abs(sumv)) exit
+       end do
+       sph_bessel = sumv*x**l/df
+    else
+       j0 = sin(x)/x
+       if(l==0) then
+          sph_bessel = j0
+          return
+       end if
+       j1 = sin(x)/(x*x) - cos(x)/x
+       do i = 1, l-1
+          j2 = real(2*i+1,double)/x*j1 - j0
+          j0 = j1
+          j1 = j2
+       end do
+       sph_bessel = j1
+    end if
+  end function sph_bessel
+
+  ! Simpson weights for n (odd, >= 3) equally spaced points
+  subroutine simpson_weights(n, h, w)
+    use numbers
+    use GenComms, only: cq_abort
+    integer, intent(in) :: n
+    real(double), intent(in) :: h
+    real(double), dimension(n), intent(out) :: w
+    integer :: i
+    if(n<3 .or. mod(n,2)==0) call cq_abort("simpson_weights: need an odd number of points >= 3 ", n)
+    w = zero
+    do i = 1, n
+       if(i==1 .or. i==n) then
+          w(i) = h/three
+       else if(mod(i,2)==0) then
+          w(i) = four*h/three
+       else
+          w(i) = two*h/three
+       end if
+    end do
+  end subroutine simpson_weights
+
+  ! Gauss-Legendre nodes and weights on [-1,1]
+  subroutine gauss_legendre(n, x, w)
+    use numbers
+    integer, intent(in) :: n
+    real(double), dimension(n), intent(out) :: x, w
+    integer :: i, j, it
+    real(double) :: z, z1, p1, p2, p3, pp
+    do i = 1, (n+1)/2
+       z = cos(pi*(real(i,double)-0.25_double)/(real(n,double)+half))
+       do it = 1, 100
+          p1 = one
+          p2 = zero
+          do j = 1, n
+             p3 = p2
+             p2 = p1
+             p1 = (real(2*j-1,double)*z*p2 - real(j-1,double)*p3)/real(j,double)
+          end do
+          pp = real(n,double)*(z*p1 - p2)/(z*z - one)
+          z1 = z
+          z = z1 - p1/pp
+          if(abs(z-z1) < 1.0e-15_double) exit
+       end do
+       x(i) = -z
+       x(n+1-i) = z
+       w(i) = two/((one - z*z)*pp*pp)
+       w(n+1-i) = w(i)
+    end do
+  end subroutine gauss_legendre
 
   ! -----------------------------------------------------------
   ! Subroutine init_run
@@ -1266,10 +1849,12 @@ contains
   ! -----------------------------------------------------------
   !
   ! Reads and validates a data file written by write_berry_file: every
-  ! keyword is required once (NOcc and Shift are optional, for files from
-  ! early versions, and then recorded as unknown), BerryFormat comes first,
-  ! records hold exactly the expected fields, and every number must be
-  ! readable and finite.
+  ! keyword is required once (NOcc and Shift are optional in format 1, for
+  ! files from early versions of the orthorhombic branch, and then recorded as
+  ! unknown; every version that writes format 2 writes both; SpeciesLabels is
+  ! absent from the first format 2 files and stays optional), BerryFormat comes
+  ! first, records hold exactly the expected fields, every number must be
+  ! readable and finite, and the strings must be those of the mesh, in order.
   !
   subroutine read_berry_file(run, filename)
 
@@ -1435,8 +2020,8 @@ contains
           if(ios/=0) call bad("unreadable Direction line")
           if(alpha<1 .or. alpha>3) call bad("Direction index must be 1, 2 or 3")
           if(have_dir(alpha)) call bad("duplicate Direction")
-          if(nstr/=run%mesh(1+mod(alpha,3))*run%mesh(1+mod(alpha+1,3))) &
-               call bad("number of strings does not match Mesh")
+          if(nstr<1 .or. real(nstr,double)/=real(run%mesh(1+mod(alpha,3)),double)* &
+               real(run%mesh(1+mod(alpha+1,3)),double)) call bad("number of strings does not match Mesh")
           run%dir(alpha)%nstr = nstr
           allocate(run%dir(alpha)%kperp(2,nstr), run%dir(alpha)%x(nstr,run%nspin))
           do i = 1, nstr
@@ -1453,6 +2038,15 @@ contains
           end do
           have_dir(alpha) = .true.
        case('End')
+          call fields(1)
+          ! Nothing but blank and comment lines may follow
+          do
+             read(lun,'(a)',iostat=ios) line
+             if(ios<0) exit
+             if(ios>0) call bad("unreadable line after End")
+             line = adjustl(line)
+             if(len_trim(line)>0 .and. line(1:1)/='#') call bad("record after End: "//trim(line))
+          end do
           exit
        case default
           call bad("unknown keyword "//trim(key))
@@ -1462,6 +2056,11 @@ contains
     if(.not.(have_cell .and. have_nspin .and. have_sf .and. have_mesh .and. have_atoms)) &
          call bad("missing Cell/Lattice, NSpin, SpinFactor, Mesh or Atoms")
     if(.not.any(have_dir)) call bad("no Direction data")
+    if(fmt_in>=2 .and. .not.(have_shift .and. have_nocc)) &
+         call bad("Shift or NOcc record missing (required in format 2)")
+    do alpha = 1, 3
+       if(have_dir(alpha)) call check_strings(alpha)
+    end do
     if(run%nsp>0 .and. any(run%species>run%nsp)) call bad("species index above SpeciesLabels")
     run%have_nocc = have_nocc
     run%have_shift = have_shift
@@ -1473,6 +2072,31 @@ contains
       character(len=*), intent(in) :: msg
       call cq_abort("Berry phase: invalid data file "//trim(filename)//": "//msg)
     end subroutine bad
+
+    ! The strings must form the mesh normal to b_a, in the order written
+    ! by process_berry (a repeated or missing string would change the average).
+    ! Without a Shift record the mesh is counted from the first string.
+    subroutine check_strings(a)
+      integer, intent(in) :: a
+      integer :: i1, i2, p1, p2, n1, n2, j
+      real(double), dimension(2) :: first, diff
+      p1 = 1 + mod(a,3)
+      p2 = 1 + mod(a+1,3)
+      n1 = run%mesh(p1)
+      n2 = run%mesh(p2)
+      first = run%dir(a)%kperp(:,1)
+      if(have_shift) first = (/ real(1-n1,double)/real(2*n1,double) + run%shift(p1), &
+           real(1-n2,double)/real(2*n2,double) + run%shift(p2) /)
+      do i1 = 1, n1
+         do i2 = 1, n2
+            j = (i1-1)*n2 + i2
+            diff = run%dir(a)%kperp(:,j) - first - &
+                 (/ real(i1-1,double)/real(n1,double), real(i2-1,double)/real(n2,double) /)
+            if(any(abs(diff-anint(diff))>1.0e-6_double)) call bad("k_perp of the strings is not the "// &
+                 "mesh normal to the direction, in order (Direction block)")
+         end do
+      end do
+    end subroutine check_strings
 
     ! The current record must hold exactly n fields (blanks or commas separate)
     subroutine fields(n)
@@ -1960,6 +2584,8 @@ contains
        if(delta<zero) minus(b,k) = .true.
        n_used = n_used + 1
     end do
+    if(n_used==0) call cq_abort("Berry phase: no run in Process.PolarisationRuns displaces one "// &
+         "coordinate of one atom from the reference: no Born effective charges. Runs skipped: ", n_skip)
     ! Symmetric sampling (sum d^3 = 0): the quadratic term cancels in the slope
     sym = abs(sd3) <= 1.0e-6_double*sa3
     zstar = zero
@@ -1983,7 +2609,11 @@ contains
        do a = 1, 3
           write(*,fmt='(8x,3f14.6)') zstar(a,:,k)
        end do
-       write(*,fmt='(8x,"Tr/3 ",f12.6)') (zstar(1,1,k)+zstar(2,2,k)+zstar(3,3,k))/three
+       if(all(sdd(:,k)>zero)) then
+          write(*,fmt='(8x,"Tr/3 ",f12.6)') (zstar(1,1,k)+zstar(2,2,k)+zstar(3,3,k))/three
+       else
+          write(*,fmt='(8x,"Tr/3 not available (missing columns)")')
+       end if
     end do
     ! Charge neutrality from the recorded ionic charges and occupied bands;
     ! unknown (old data file without NOcc) is not taken as neutral

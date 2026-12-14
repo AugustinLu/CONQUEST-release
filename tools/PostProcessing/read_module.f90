@@ -394,7 +394,8 @@ contains
     use datatypes
     use numbers
     use local, only: berry_mp, berry_mp_shift, berry_direction, berry_nocc_in, berry_net_charge, &
-         berry_file, berry_n_runs, berry_runs, bec_disp_tol, flag_bec_asr, i_job, berry_table_mb, berry_max_mem_mb
+         berry_file, berry_n_runs, berry_runs, bec_disp_tol, flag_bec_asr, i_job, berry_table_mb, berry_max_mem_mb, &
+         berry_ortho_tol
     use input_module
     use global_module, only: lat_vec_inv
     use GenComms, only: cq_abort
@@ -455,9 +456,14 @@ contains
             call cq_abort("Process.BerryDirection must be 0 (all), 1, 2 or 3: ",berry_direction)
        berry_nocc_in(1) = fdf_integer('Process.BerryNumOccupied',0)
        berry_nocc_in(2) = fdf_integer('Process.BerryNumOccupiedDown',berry_nocc_in(1))
+       if(any(berry_nocc_in<0)) call cq_abort("Process.BerryNumOccupied and Process.BerryNumOccupiedDown "// &
+            "must not be negative (0: count the bands below Ef) ", berry_nocc_in(1), berry_nocc_in(2))
        berry_net_charge = fdf_double('General.NetCharge',zero)
        berry_table_mb = fdf_double('Process.BerryTableMB',4000.0_double)
        berry_max_mem_mb = fdf_double('Process.BerryMaxMemoryMB',0.0_double)
+       berry_ortho_tol = fdf_double('Process.BerryOrthoTolerance',1.0e-4_double)
+       if(.not.(berry_ortho_tol>zero .and. berry_ortho_tol<=huge(zero))) &
+            call cq_abort("Process.BerryOrthoTolerance must be a positive number")
     else
        ! Directories holding the data files, one per line (first = reference)
        if(fdf_block('Process.PolarisationRuns')) then
@@ -597,7 +603,7 @@ contains
     use local, ONLY: nkp, n_eval_window, efermi, kx, ky, kz, wtk, efermi, stm_bias, stm_broad, &
          n_bands_active, eigenvalues, band_no, flag_only_charge, flag_by_kpoint, E_wf_min, E_wf_max, &
          flag_wf_range, n_bands_total, band_active_kp, band_active_all, n_bands_process, band_proc_no, &
-         band_full_to_active, i_job
+         band_full_to_active, i_job, occupations, occ_missing
     use units, ONLY: HaToeV
     use global_module, only: flag_wf_range_Ef, nspin
     use GenComms, only: cq_abort
@@ -632,11 +638,17 @@ contains
        read(17,fmt='(a6,2f18.10)') str,efermi(1), efermi(2)
        write(*,fmt='(4x,"Fermi levels: ",2f12.5," Ha   (=",2f10.3," eV)")') efermi, efermi*HaToeV
     end if
+    if(i_job==9 .and. .not.all(abs(efermi)<=huge(zero))) call cq_abort("eigenvalues.dat: Fermi level is not "// &
+         "a finite number")
     read(17,*) str
     ! Allocate memory
     allocate(kx(nkp),ky(nkp),kz(nkp),wtk(nkp))
     allocate(eigenvalues(n_evals,nkp,nspin), band_active_kp(n_evals,nkp,nspin), band_active_all(n_evals,nspin))
     allocate(band_full_to_active(n_evals))
+    if(i_job==9) then
+       allocate(occupations(n_evals,nkp,nspin))
+       occupations = occ_missing
+    end if
     band_full_to_active = 0
     eigenvalues = zero
     band_active_kp = 0
@@ -663,7 +675,27 @@ contains
        do i_kp = 1,nkp
           read(17,*) idum,kx(i_kp),ky(i_kp),kz(i_kp),wtk(i_kp)
           do i_eval = 1,n_evals
-             read(17,*) idum, eval
+             if(i_job==9) then
+                ! Berry phase: also the occupation (third column), which files
+                ! from early versions of CONQUEST do not have
+                read(17,'(a)',iostat=ios) str
+                if(ios/=0) call cq_abort("eigenvalues.dat: file too short (k-point, band) ", i_kp, i_eval)
+                ! '/' would end the read early, '*' is a repeat count or an overflow, ',' can skip a value
+                if(scan(str,'/*,')>0) call cq_abort("eigenvalues.dat: unreadable line "//trim(str))
+                read(str,*,iostat=ios) idum, eval
+                if(ios/=0 .or. idum/=i_eval) call cq_abort("eigenvalues.dat: cannot read the band "// &
+                     "(k-point, band) ", i_kp, i_eval)
+                if(.not.(abs(eval)<=huge(eval))) call cq_abort("eigenvalues.dat: eigenvalue is not a finite "// &
+                     "number (k-point, band) ", i_kp, i_eval)
+                read(str,*,iostat=ios) idum, eval, occupations(i_eval,i_kp,i_spin)
+                if(ios<0) then
+                   occupations(i_eval,i_kp,i_spin) = occ_missing
+                else if(ios>0 .or. .not.(abs(occupations(i_eval,i_kp,i_spin))<=two)) then
+                   call cq_abort("eigenvalues.dat: unreadable occupation (k-point, band) ", i_kp, i_eval)
+                end if
+             else
+                read(17,*) idum, eval
+             end if
              eigenvalues(i_eval,i_kp,i_spin) = eval
              if(flag_wf_range) then
                 if(eval>=Emin(i_spin).AND.eval<=Emax(i_spin)) then
@@ -707,7 +739,8 @@ contains
   ! Atom indices from the files are range-checked.  With check (Berry phase)
   ! the eigenvalue stored with each band must match eigenvalues.dat (so that
   ! coefficients from another run or structure are refused), every atom must
-  ! appear exactly once per band, k-point and spin, and the coefficient array
+  ! appear exactly once per band, k-point and spin, every coefficient must be a
+  ! finite number (so must the eigenvalues), and the coefficient array
   ! is checked against Process.BerryMaxMemoryMB before it is allocated.
   subroutine read_psi_coeffs(stub, check)
 
@@ -768,6 +801,8 @@ contains
                       if(i/=band_no(i_band)) call cq_abort("Wavefunction file does not match the "// &
                            "bands expected from WaveFunctionsOut/IO.maxnoWF: file, expected ", i, band_no(i_band))
                       if(chk) then
+                         if(.not.(abs(eval)<=huge(eval))) call cq_abort("Wavefunction file "//trim(filename)// &
+                              ": eigenvalue is not a finite number for band, k-point ", i, i_kp)
                          if(abs(eval-eigenvalues(i,i_kp,i_spin))>eval_tol) call cq_abort("Wavefunction "// &
                               "file "//trim(filename)//" does not belong to this run: its eigenvalue differs "// &
                               "from eigenvalues.dat (Ha) ", eval, eigenvalues(i,i_kp,i_spin))
@@ -812,6 +847,8 @@ contains
                       if(i/=band_no(i_band)) call cq_abort("Wavefunction file does not match the "// &
                            "bands expected from WaveFunctionsOut/IO.maxnoWF: file, expected ", i, band_no(i_band))
                       if(chk) then
+                         if(.not.(abs(eval)<=huge(eval))) call cq_abort("Wavefunction file "//trim(filename)// &
+                              ": eigenvalue is not a finite number for band, k-point ", i, i_kp)
                          if(abs(eval-eigenvalues(i,i_kp,i_spin))>eval_tol) call cq_abort("Wavefunction "// &
                               "file "//trim(filename)//" does not belong to this run: its eigenvalue differs "// &
                               "from eigenvalues.dat (Ha) ", eval, eigenvalues(i,i_kp,i_spin))
@@ -846,6 +883,8 @@ contains
                 if(band_active_kp(band_no(i_band), i_kp, i_spin) /= 1) cycle
                 if(.not.all(seen(:,i_band,i_kp,i_spin))) call cq_abort("Wavefunction files: an atom is "// &
                      "missing for band, k-point ", band_no(i_band), i_kp)
+                if(.not.all(abs(evec_coeff(:,:,i_band,i_kp,i_spin))<=huge(mb))) call cq_abort("Wavefunction "// &
+                     "files: a coefficient is not a finite number for band, k-point ", band_no(i_band), i_kp)
              end do
           end do
        end do
@@ -896,11 +935,12 @@ contains
   
   ! Outputs of an earlier Berry-phase job must not survive a failed run, so they
   ! are removed as soon as the job is known, before anything else can fail:
-  ! pol: Process.BerryFile (only if it is a Berry-phase data file; any other
+  ! pol (or ber): Process.BerryFile (only if it is a Berry-phase data file; any other
   ! file at that path stops the job); bec: BEC_extended.xyz and BEC_tensors.json
   subroutine clear_berry_outputs
 
     use input_module, only: fdf_string, leqi
+    use GenComms, only: inode, ionode, my_barrier
 
     implicit none
 
@@ -908,7 +948,12 @@ contains
     character(len=80) :: filename
 
     job = fdf_string(3,'Process.Job','pos')
-    if(leqi(job,'pol') .or. leqi(job,'ber')) then
+    ! One process removes the files; the others wait, then check_serial (berry_module) stops the job
+    if(inode/=ionode) then
+       call my_barrier
+       return
+    end if
+    if(leqi(job,'pol') .or. leqi(job,'ber')) then ! The names read_input accepts
        filename = fdf_string(80,'Process.BerryFile','BerryPolarisation.dat')
        call check_berry_output(trim(filename))
        call remove_file(trim(filename))
@@ -916,6 +961,7 @@ contains
        call remove_file('BEC_extended.xyz')
        call remove_file('BEC_tensors.json')
     end if
+    call my_barrier
     return
   end subroutine clear_berry_outputs
 
@@ -948,6 +994,7 @@ contains
   subroutine remove_file(filename)
 
     use input_module, only: io_assign, io_close
+    use GenComms, only: cq_abort
 
     implicit none
 
@@ -960,8 +1007,10 @@ contains
     if(.not.exists) return
     call io_assign(lun)
     open(unit=lun, file=filename, status='old', iostat=ios)
-    if(ios==0) close(unit=lun, status='delete')
+    if(ios==0) close(unit=lun, status='delete', iostat=ios)
     call io_close(lun)
+    inquire(file=filename, exist=exists)
+    if(ios/=0 .or. exists) call cq_abort("Berry phase: cannot remove the output of an earlier run: "//filename)
     write(*,fmt='(4x,"Removed ",a," from an earlier run")') filename
     return
   end subroutine remove_file

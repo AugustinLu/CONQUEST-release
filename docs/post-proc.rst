@@ -377,7 +377,8 @@ change of polarisation between structures, the mode effective charge of
 a distortion and the Born effective charge (BEC) tensors.  Unlike the
 Resta approach in CONQUEST itself (see :ref:`es_pol`), which needs a
 large cell and :math:`\Gamma`-point sampling, this works with the
-primitive cell and a Monkhorst-Pack mesh.
+primitive cell and a Monkhorst-Pack mesh.  To calculate Born effective
+charges, start with the :ref:`step-by-step guide <pp_bec_steps>`.
 
 The cell may be general (non-orthogonal): lattice vectors
 :math:`\mathbf{a}_\alpha` with reciprocal vectors :math:`\mathbf{b}_\alpha`
@@ -418,17 +419,24 @@ basis) and for multi-site support functions, ``Basis.MultisiteSF T``
 (CONQUEST writes their coefficients in the PAO basis, but this path has
 not been tested); collinear spin with at least one occupied band in each
 spin channel (a fully polarised insulator with an empty channel is not
-supported).  **Not yet tested:** spin-polarised calculations and
-meshes that are not Gamma-centred; all validation so far used primitive
-PAOs, no spin and ``Diag.GammaCentred T``.  The method needs a gapped,
-fully occupied manifold: ``PostProcessCQ`` checks only that the same
-number of bands lies below the Fermi level at every k-point and that the
-electron count matches, and warns for a small gap.  When
-``Process.BerryNumOccupied`` is set, that number is used even if the
-count below the Fermi level changes with k (a warning is given); the
-electron-count check still applies.  It does not check
-that the SCF occupations were integer, so use a gap that is large
-compared with the smearing.  ``PostProcessCQ`` runs these jobs serially
+supported).  PAOs with angular momentum above 3 are refused.  Spin
+polarisation and a mesh that is not Gamma-centred have been run only in one
+small test in an orthorhombic cell (triplet O\ :sub:`2`), without a
+reference value to compare with; all other validation used primitive PAOs,
+no spin and ``Diag.GammaCentred T``.  The method needs a gapped, fully occupied
+manifold: ``PostProcessCQ`` checks that the same number of bands lies
+below the Fermi level at every k-point and that the electron count
+matches, and warns for a small gap.  When ``Process.BerryNumOccupied`` is
+set, that number is used even if the count below the Fermi level changes
+with k (a warning is given); the electron-count check still applies.
+The occupations in ``eigenvalues.dat``, if the file has them, are compared
+with 1 for the occupied and 0 for the empty bands: a difference above 0.01
+stops the job (a warning only, if ``Process.BerryNumOccupied`` is set), and
+a smaller one that shows in the four decimals of the file gives a warning.
+**The CONQUEST version of this branch does not write the occupations** (later
+versions do); ``PostProcessCQ`` then warns that they were not checked, so
+use a gap that is large compared with the smearing and check this
+yourself.  ``PostProcessCQ`` runs these jobs serially
 and stops if started on more than one MPI process: start one process per
 structure.  It does not check that the SCF converged: check
 ``Conquest_out`` of every run, in particular in a finite-difference
@@ -495,6 +503,7 @@ which the jobs below check against their own ``Conquest_input``.
    Process.BerryFile string (default: BerryPolarisation.dat)
    Process.BerryTableMB real (default: 4000; largest memory for storing PAOs on the grid)
    Process.BerryMaxMemoryMB real (default: 0, no check; stop if the estimated memory is larger)
+   Process.BerryOrthoTolerance real (default: 1e-4; largest deviation from orthonormal bands accepted, see below)
 
 The memory estimate is printed before the calculation: four arrays of
 the occupied wavefunctions on the grid (16 bytes per band and grid point
@@ -504,19 +513,49 @@ actual size, if they fit within ``Process.BerryTableMB`` and what
 ``Process.BerryMaxMemoryMB`` leaves; otherwise the PAOs are evaluated
 again for every k-point, which is slower.  The wavefunction arrays grow
 as the number of bands times the number of grid points, so large cells
-need a lot of memory.  A data file left by an earlier run is deleted as soon as the input is
-loaded, before anything else that can fail (``bec`` likewise deletes
-``BEC_extended.xyz`` and ``BEC_tensors.json``); if ``Process.BerryFile``
-names an existing file that is not a Berry-phase data file, the job
-stops instead.  Data-file records are separated by spaces only: ``/``,
-``,`` and repeat counts (``2*0.25``) are refused.  The wavefunction files must belong to
-the run: the eigenvalue stored with each band must match
-``eigenvalues.dat`` to 1e-8 Ha, and every atom must appear once per band
-and k-point; otherwise the job stops.  A missing ``eigenvalues.dat``,
+need a lot of memory.  The orthonormality check described below needs the
+overlap matrix between PAOs in range, its radial tables (which grow as the
+square of the number of radial functions) and two coefficient arrays; they
+are counted against ``Process.BerryMaxMemoryMB`` too and freed before the
+wavefunctions are built.
+
+A data file left by an earlier run is deleted as soon as the input is
+loaded, before the checks that can stop the job (``bec`` likewise deletes
+``BEC_extended.xyz`` and ``BEC_tensors.json``); the job stops if the old
+file cannot be deleted, or if ``Process.BerryFile`` names an existing file
+that is not a Berry-phase data file.  Data-file records are separated by
+spaces only: ``/``, ``,`` and repeat counts (``2*0.25``) are refused, the
+strings must be those of the mesh, in order, and only blank and comment
+lines may follow the ``End`` line.  This branch writes data file format 2,
+with the lattice vectors; ``Shift`` and ``NOcc`` are required in it
+(``SpeciesLabels`` is missing from the first such files and stays
+optional).  Format 1 files (orthorhombic cells) are still read; format 3
+files and ``Overlap`` records, from the release branch, are refused.
+
+The wavefunction files, ``eigenvalues.dat`` and the coordinates must come
+from the same CONQUEST run.  The job stops if the eigenvalue stored with a
+band differs from ``eigenvalues.dat`` by more than 1e-8 Ha, if an atom is
+missing or repeated, if a number is not finite, or if the occupied bands
+are not orthonormal at some k-point with the overlap matrix :math:`S` of
+the coordinates and PAOs read: the largest eigenvalue (in magnitude) of
+:math:`C^\dagger S C - 1` is printed and must not exceed
+``Process.BerryOrthoTolerance``.  :math:`S` is calculated as two-centre
+integrals for any cell, without the grid, so the test does not depend on
+the grid spacing.  It finds files of another structure even when the
+eigenvalues agree, as for displacements :math:`\pm\delta` from a centre of
+inversion.  In tests on this branch it was at most 2.1e-5 for matching
+files (395 runs: BaTiO\ :sub:`3` in orthorhombic, rotated and sheared
+cells, tetragonal and monoclinic ZrO\ :sub:`2`, DZP and TZTP basis sets) and
+4e-3 or more when one atom was 0.02 bohr away from its position in the
+CONQUEST run.
+The value grows in proportion to the displacement, so differences below
+about 0.0005 bohr are not found, and a shift of all atoms together is not
+either.  Files from a run with the same coordinates and PAOs but other
+settings (e.g. functional or SCF) are not all recognised: do not mix the
+files of different runs.  A missing ``eigenvalues.dat``,
 wavefunction file or block file, an energy window (``IO.min_wf_E``,
 ``IO.max_wf_E``) that contains no band and a negative ``IO.maxnoWF``
-also stop the job.  Fatal input errors give a non-zero exit status.  Data files of the release branch's matrix routes (format 3,
-``Overlap`` record) are refused on this branch.
+also stop the job.  Fatal input errors give a non-zero exit status.
 
 Polarisation change and mode effective charge
 ---------------------------------------------
@@ -564,6 +603,56 @@ individual atoms.
 Born effective charges
 ----------------------
 
+.. _pp_bec_steps:
+
+**Step by step.**  The tensors come from one reference structure and, for
+every atom and Cartesian direction (x, y and z, also in a
+non-orthogonal cell), two runs with that atom moved by
+:math:`\pm\delta`: :math:`6N+1` CONQUEST runs for :math:`N` atoms.
+
+1. *Reference run.*  Make a directory, here ``ref_dir``, with the relaxed
+   structure: ``Conquest_input``, the coordinates and the ion files.  Use
+   the settings given above under "The CONQUEST run" (static,
+   diagonalisation, Monkhorst-Pack mesh, all occupied bands written, tight
+   SCF).  Run CONQUEST there, then ``PostProcessCQ`` with ``Process.Job
+   pol``, and check that the SCF converged, that the number of occupied
+   bands is right and that the gap is open.
+2. *Create the displaced runs* with the script
+   ``tools/PostProcessing/make_bec_displacements.py`` of the CONQUEST
+   source (it needs Python 3 and nothing else; ``--help`` lists the
+   options).  It only writes input files and does not start CONQUEST::
+
+      python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
+
+   This makes the new directory ``bec_dir`` with ``ref`` (undisplaced) and
+   two directories for each atom and direction, e.g. ``a0001_x_p`` and
+   ``a0001_x_m`` for atom 1 moved by :math:`+\delta` and :math:`-\delta`
+   along x (:math:`\delta` in bohr).  Each is ready to run.
+3. *Run CONQUEST, then PostProcessCQ* (one process, ``Process.Job pol`` is
+   already set) in ``ref`` and in every ``a*`` directory.
+4. *Combine:* run ``PostProcessCQ`` in ``bec_dir`` itself, whose
+   ``Conquest_input`` the script has written with ``Process.Job bec`` and
+   the list of runs.  The tensors are printed and written to
+   ``BEC_tensors.json`` and ``BEC_extended.xyz`` in ``bec_dir``.
+
+Steps 3 and 4 as a bash script (save it to a file; it stops at the first
+failure, so that step 4 never uses an incomplete set of runs)::
+
+   set -e
+   for d in bec_dir/ref bec_dir/a*; do
+      (cd "$d"; mpirun Conquest; PostProcessCQ)
+   done
+   cd bec_dir
+   PostProcessCQ
+
+After a failure, delete ``BerryPolarisation.dat`` in the directory
+concerned if there is one, since ``bec`` would use it, repeat the
+two commands in it and in those after it, and then run step 4.
+Finally check that every SCF converged, that the acoustic sum is small, and
+the convergence with :math:`\delta` (0.01-0.02 bohr is usually suitable;
+compare e.g. :math:`\pm 0.02` and :math:`\pm 0.01` bohr), the k-point mesh
+and the SCF.  The rest of this section gives the details.
+
 With ``Process.Job bec``, the runs listed in
 ``Process.PolarisationRuns`` (the undisplaced reference first) must each
 displace one Cartesian coordinate (x, y or z, also in a non-orthogonal
@@ -577,7 +666,8 @@ fit through the origin, which is the central difference for a
    Z^*_{\kappa,\alpha\beta} = \frac{\Omega}{e}\frac{\partial P_\alpha}{\partial u_{\kappa\beta}}
 
 includes the ionic charge.  Runs that move more than one coordinate are
-rejected with an explanation.  The method of each column is reported as
+rejected with an explanation, and the job stops if no usable run is
+left.  The method of each column is reported as
 ``C`` (central: displacements with :math:`\sum\delta^3 = 0`, e.g. equal
 :math:`\pm\delta`, so that the quadratic response cancels), ``A``
 (both signs but asymmetric: first-order accurate), ``F`` (one-sided) or
@@ -613,7 +703,7 @@ series, so allow about 0.03 e for sampling at such meshes.
    Process.BECDispTolerance real (default: 1e-5 bohr; smaller changes are ignored)
    Process.BECApplyASR boolean (default: F; ASR-corrected tensors in BEC_extended.xyz)
 
-The script ``tools/PostProcessing/make_bec_displacements.py`` creates
+The script ``make_bec_displacements.py`` (step 2 above) creates
 the displaced run directories from a reference directory (displacements
 along the Cartesian axes, converted to fractional coordinates with the
 inverse lattice when the coordinates are fractional), sets
@@ -623,7 +713,8 @@ final step.  The displaced coordinates are written to the base name of
 ``IO.Coordinates`` in each directory, ``IO.Coordinates`` is set to it and
 any ``Process.Coordinates`` is removed, so that CONQUEST and
 ``PostProcessCQ`` read the same structure.  Keywords are replaced under
-any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored).
+any spelling CONQUEST accepts (case, ``.``, ``_`` and ``-`` ignored;
+``Keyword=value`` is the same as ``Keyword value``).
 A coordinate file name containing spaces is read as CONQUEST reads it
 (the rest of the line) and written in quotes; Fortran exponents
 (``1.0D+01``) are accepted in the coordinate file.  By default the
@@ -632,21 +723,8 @@ A coordinate file name containing spaces is read as CONQUEST reads it
 ``ChemicalSpeciesLabel``; ``--copy`` lists other files, which keep their
 path relative to the reference directory and may not name a generated
 file or lie outside that directory.  ``Process.BerryFile``, if set, must
-be a plain file name, since each run needs its own data file.  Run
-PostProcessCQ only after CONQUEST succeeded (``&&``), so that it cannot
-read the wavefunctions of an earlier run:
-
-::
-
-   python3 make_bec_displacements.py ref_dir bec_dir --delta 0.02
-   for d in bec_dir/ref bec_dir/a*; do
-      (cd $d && mpirun Conquest && PostProcessCQ) || echo "$d failed"
-   done
-   cd bec_dir && PostProcessCQ
-
-A displacement of 0.01-0.02 bohr is usually suitable; check the
-convergence with the displacement (e.g. compare :math:`\pm 0.02` and
-:math:`\pm 0.01` bohr), the k-point mesh and the SCF.
+be a plain file name, since each run needs its own data file.  The output
+directory must not exist.
 
 Go to :ref:`top <post-proc>`.
 
