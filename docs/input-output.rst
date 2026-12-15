@@ -171,7 +171,11 @@ the key output flag is given.  Further output flags are described in :ref:`input
   * Atom-projected density of states (``IO.write_proj_DOS``)
   * Atomic charges, using the Mulliken approach (``IO.AtomChargeOutput``)
 
-The Kohn-Sham eigenvalues are output in the ``eigenvalues.dat`` file.
+The Kohn-Sham eigenvalues are output in the ``eigenvalues.dat`` file,
+for each k-point (number, coordinates and weight) followed by one line
+per band: band number, eigenvalue (Ha) and occupancy per spin channel
+with the k-point weight removed (between 0 and 1 for Fermi-Dirac
+smearing; not written for a k-point of zero weight).
 The charge densities need post-processing to convert from the
 standard output format to a file compatible with visualisation
 (current supported formats include Gaussian CUBE file and OpenDX

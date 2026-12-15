@@ -429,14 +429,14 @@ below the Fermi level at every k-point and that the electron count
 matches, and warns for a small gap.  When ``Process.BerryNumOccupied`` is
 set, that number is used even if the count below the Fermi level changes
 with k (a warning is given); the electron-count check still applies.
-The occupations in ``eigenvalues.dat``, if the file has them, are compared
-with 1 for the occupied and 0 for the empty bands: a difference above 0.01
-stops the job (a warning only, if ``Process.BerryNumOccupied`` is set), and
-a smaller one that shows in the four decimals of the file gives a warning.
-**The CONQUEST version of this branch does not write the occupations** (later
-versions do); ``PostProcessCQ`` then warns that they were not checked, so
-use a gap that is large compared with the smearing and check this
-yourself.  ``PostProcessCQ`` runs these jobs serially
+The occupations in ``eigenvalues.dat`` (third column) are compared with 1
+for the occupied and 0 for the empty bands: a difference above 0.01 stops
+the job (a warning only, if ``Process.BerryNumOccupied`` is set), and a
+smaller one that shows in the four decimals of the file gives a warning.
+Files written by older versions of CONQUEST have no occupations;
+``PostProcessCQ`` then warns that they were not checked, so use a gap that
+is large compared with the smearing and check this yourself.
+``PostProcessCQ`` runs these jobs serially
 and stops if started on more than one MPI process: start one process per
 structure.  It does not check that the SCF converged: check
 ``Conquest_out`` of every run, in particular in a finite-difference
