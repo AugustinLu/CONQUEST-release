@@ -117,13 +117,67 @@ contains
     return
   end subroutine read_general_input
 
+  ! Value of a keyword from the block of the element that is open or, if it is not there,
+  ! from outside all blocks
+  logical function general_boolean(label,default)
+
+    use input_module, ONLY: fdf_boolean, fdf_defined, fdf_outside_blocks, leqi
+
+    implicit none
+
+    character(len=*), intent(in) :: label
+    logical, intent(in) :: default
+
+    character(len=80) :: value
+    character(len=40) :: name
+
+    name = label
+    if(fdf_defined(trim(name)) .or. .not.fdf_outside_blocks(label,value)) then
+       general_boolean = fdf_boolean(trim(name),default)
+       return
+    end if
+    if(leqi(value,'no') .or. leqi(value,'false') .or. leqi(value,'.false.') .or. &
+         leqi(value,'f') .or. leqi(value,'n')) then
+       general_boolean = .false.
+    else if(len_trim(value)==0 .or. leqi(value,'yes') .or. leqi(value,'true') .or. &
+         leqi(value,'.true.') .or. leqi(value,'t') .or. leqi(value,'y')) then
+       general_boolean = .true.
+    else
+       call cq_abort("Unexpected logical value for "//label//": "//trim(value))
+    end if
+    write(*,fmt='(4x,a," given outside the blocks of the elements: ",l1)') label, general_boolean
+  end function general_boolean
+
+  integer function general_integer(label,default)
+
+    use input_module, ONLY: fdf_integer, fdf_defined, fdf_outside_blocks
+
+    implicit none
+
+    character(len=*), intent(in) :: label
+    integer, intent(in) :: default
+
+    character(len=80) :: value
+    character(len=40) :: name
+    integer :: ios
+
+    name = label
+    if(fdf_defined(trim(name)) .or. .not.fdf_outside_blocks(label,value)) then
+       general_integer = fdf_integer(trim(name),default)
+       return
+    end if
+    read(value,*,iostat=ios) general_integer
+    if(ios/=0) call cq_abort("Unexpected integer value for "//label//": "//trim(value))
+    write(*,fmt='(4x,a," given outside the blocks of the elements: ",i3)') label, general_integer
+  end function general_integer
+
   ! Read input from Conquest_ion_input for a species
   ! This routine also reads input and output from Hamann code
   subroutine read_species_input(species)
 
     use numbers
     use input_module, ONLY: fdf_block, fdf_string, leqi, fdf_integer, fdf_double, fdf_boolean, &
-         fdf_endblock
+         fdf_endblock, fdf_defined
     use pseudo_atom_info, ONLY: paos, flag_use_Vl, val, deltaE_large_radius, deltaE_small_radius, &
          flag_default_cutoffs, pao_cutoff_energies, pao_cutoff_radii, pao_cutoff_default, &
          deltaE_large_radius_semicore_hgh
@@ -261,14 +315,18 @@ contains
        flag_default = .true.
        ! If there are no polarisation orbitals, change default
        if(basis_size == minimal .or. paos%n_shells==val%n_occ) flag_default = .false.
-       paos%flag_perturb_polarise = fdf_boolean("Atom.Perturbative_Polarised",flag_default)
+       ! These four keywords belong into the block of the element. If they are not there, a value
+       ! outside all blocks holds for all elements
+       paos%flag_perturb_polarise = general_boolean("Atom.Perturbative_Polarised",flag_default)
+       if(.not.flag_default .and. .not.fdf_defined("Atom.Perturbative_Polarised")) &
+            paos%flag_perturb_polarise = .false.
        paos%polarised_shell = 0
        if(paos%flag_perturb_polarise .and. flag_default) then
           ! This is for compatibility but should be false
-          flag_use_Vl = fdf_boolean('Atom.UseVl',flag_gen_use_Vl)
+          flag_use_Vl = general_boolean('Atom.UseVl',flag_gen_use_Vl)
           ! Do we have state to polarise? 
-          paos%polarised_n = fdf_integer("Atom.PolarisedN",0)
-          paos%polarised_l = fdf_integer("Atom.PolarisedL",-1)
+          paos%polarised_n = general_integer("Atom.PolarisedN",0)
+          paos%polarised_l = general_integer("Atom.PolarisedL",-1)
           !
           ! Default to outer shell (or previous if outer shell has l=2)
           !

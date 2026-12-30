@@ -411,6 +411,43 @@ contains
     return
   end function fdf_defined
 
+  logical function fdf_outside_blocks(label,value)
+
+    ! Looks for a keyword outside all %block ... %endblock parts, wherever we are.
+    ! value is the word after it (blank if there is none)
+
+    implicit none
+
+    character(len=*), intent(in)  :: label
+    character(len=*), intent(out) :: value
+
+    character(len=80) :: word
+    integer :: i
+    logical :: inside
+
+    fdf_outside_blocks = .false.
+    value = ' '
+    inside = .false.
+    do i=1,input_lines
+       ! The same rules as for all other keywords ("=" and ":" separate words, comments are left out)
+       line = input_array(i)
+       call fdf_parse
+       if(ntokens==0) cycle
+       word = line(first(1):last(1))
+       if(leqi(word,'%block')) then
+          inside = .true.
+       else if(leqi(word,'%endblock')) then
+          inside = .false.
+       else if(.not.inside) then
+          if(labeleq(label,trim(word))) then
+             if(ntokens>1) value = line(first(2):last(2))
+             fdf_outside_blocks = .true.
+             return
+          end if
+       end if
+    end do
+  end function fdf_outside_blocks
+
   logical function fdf_locate(label)
 !
 !     Searches for label in the fdf hierarchy. If it appears and it
